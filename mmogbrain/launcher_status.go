@@ -16,9 +16,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/handlers"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/handlers"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 )
 
 // launcherUID is the identity both launcher handlers key their rows by: the

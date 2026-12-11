@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -202,7 +204,12 @@ func withoutPveSeasonMaps(maps []GameMap) []GameMap {
 	return out
 }
 
+// TDM is the rotation too: it already carries the maps upstream adds for TDM
+// on 2026-10-29 (Ryugu Haven/Space02, Amirani, Elysium).
+var tdmMaps = availableMaps
+
 var mapsByGameMode = map[string][]GameMap{
+	"TDM":       tdmMaps,
 	"Onslaught": onslaughtMaps,
 	"TM":        {{Name: "Highlands", Path: "/Game/Maps/MP/Highlands/MP_Highlands_P"}},
 	"TMBasic":   {{Name: "Highlands", Path: "/Game/Maps/MP/Highlands/MP_Highlands_P"}},
@@ -246,8 +253,26 @@ func GameModeConfigs() []GameModeConfig {
 	if ModeEnabled(HavocGameMode) {
 		out = append(out, GameModeConfig{Name: havocClientName, TeamSize: pveTeamSize})
 	}
+	if customGameListed() {
+		out = append(out, GameModeConfig{Name: CustomGameClientName, TeamSize: 5})
+	}
 	return out
 }
+
+// Custom Game: the client's mode list (GlobalUI m_gameModeList) has a
+// "CustomGame" entry (YGMT_CUSTOMGAME, UI_GameMode_Icon_CustomMatch). The
+// client keeps only the entries whose name the server lists (0x1404FE2A0
+// filters the built-in list by the mmog mode names at +0x3810; a name with no
+// built-in entry makes no tile). Clicking it does not queue:
+// UI_Screen_SelectGameMode's GameModeButtonClicked sends type 20 (CUSTOMGAME)
+// to NavigateToScreen(29), the custom match lobby (UI_Screen_CustomMatchLobby),
+// and type 7 (TUTORIAL) to StartTutorial; every other type queues. Listed only
+// with DN_CUSTOM_GAME_TILE=1, to explore what the lobby asks the server for
+// (operator 2026-11-04); the custom rooms behind it are not implemented.
+// GUESS: team size 5.
+const CustomGameClientName = "CustomGame"
+
+func customGameListed() bool { return CustomGameListed() } // switches.go
 
 // Havoc: the wave-defence mode (GameMode_Havoc_BP, YGMT_HAVOC). The client's
 // own mode list (GlobalUI.uasset) has an entry named "HAVOC" with
@@ -271,7 +296,7 @@ var havocMaps = []GameMap{
 	{Name: "HVC_Map2", Path: "/Game/Maps/Havoc/Map2/HVC_Map2_P"},
 }
 
-func havocListed() bool { return os.Getenv("DN_HAVOC") == "1" }
+func havocListed() bool { return HavocListed() } // switches.go
 
 // PvE season events (mmogbrain's pve_seasons.go).
 //
@@ -334,9 +359,18 @@ type Matchmaker struct {
 	// have not queued: once the oldest queued player has waited this long, the
 	// match starts with whoever is queued.
 	MaxWait time.Duration
+	// sizeMu guards PlayersPerMatch and MaxWait once the matchmaker runs:
+	// the admin dashboard changes them (SetSizing, switches.go).
+	sizeMu sync.RWMutex
+	// hold stops new matches from forming (queued players keep waiting):
+	// the admin dashboard's restart waits for the running ones to end.
+	hold atomic.Bool
 	// BackfillWindow lets waiting players join a running match that started
 	// less than this ago instead of starting a new one (backfill.go). 0 = off.
 	BackfillWindow time.Duration
+	// BackfillModes are the game modes (as run, e.g. "TDM") whose running
+	// matches take late joiners; a mode not listed never backfills.
+	BackfillModes map[string]bool
 	// seenInstance remembers which instance ids the control plane has ever
 	// answered a 200 for. Without it a 404 cannot be read: it means "the host
 	// is gone" on dn-dedicated and "there is no such route" on game-manager,
@@ -660,16 +694,30 @@ func (m *Matchmaker) tick() error {
 		m.Log.WithError(err).Warn("stale match sweep failed")
 	}
 	m.pollBattleServers()
+	if m.hold.Load() {
+		return nil // no new matches while a restart waits (SetHold, switches.go)
+	}
 
 	// Group by game_mode and tier_min to match players within compatible tier ranges.
 	// Players with the same tier_min are treated as compatible for matchmaking.
 	// And by fleet_type: a match has ONE fleet tier for everyone in it (the
 	// battle server reads it once into its GameState, see fleetTierURLValue),
 	// so Recruit, Veteran and Legendary fleets never share a match.
+	// And by pvp_only: the PvP-only pool never shares a match (pvp_only.go).
+	//
+	// Longest wait first. With every battle server busy (dn-dedicated's
+	// memory cap, 503 "battle server capacity reached") a freed server goes to
+	// the first group that is ready, so the order decides who gets it. It was
+	// the GROUP BY order -- alphabetical by mode -- and on 2026-11-29 a
+	// Veteran Team Elimination player waited 20:03:27-20:08:22 at 8/8 servers
+	// while Onslaught (20:04, 20:06) and TDM (20:09) players who queued after
+	// him got the freed servers. datetime() puts both stored formats
+	// (datetime('now') and RFC 3339) on one scale.
 	rows, err := m.DB.Query(`
-		SELECT game_mode, tier_min, fleet_type, COUNT(*) as cnt, MIN(queued_at)
+		SELECT game_mode, tier_min, fleet_type, pvp_only, COUNT(*) as cnt, MIN(queued_at)
 		FROM queue_entries WHERE status='waiting'
-		GROUP BY game_mode, tier_min, fleet_type
+		GROUP BY game_mode, tier_min, fleet_type, pvp_only
+		ORDER BY MIN(datetime(queued_at)), game_mode, fleet_type
 	`)
 	if err != nil {
 		return fmt.Errorf("queue query: %w", err)
@@ -682,13 +730,14 @@ func (m *Matchmaker) tick() error {
 		GameMode  string
 		TierMin   int
 		FleetType int
+		PvPOnly   bool
 		Count     int
 		Oldest    string
 	}
 	var buckets []bucket
 	for rows.Next() {
 		var b bucket
-		if err := rows.Scan(&b.GameMode, &b.TierMin, &b.FleetType, &b.Count, &b.Oldest); err != nil {
+		if err := rows.Scan(&b.GameMode, &b.TierMin, &b.FleetType, &b.PvPOnly, &b.Count, &b.Oldest); err != nil {
 			return fmt.Errorf("scan ready queue counts: %w", err)
 		}
 		buckets = append(buckets, b)
@@ -698,39 +747,52 @@ func (m *Matchmaker) tick() error {
 	}
 	_ = rows.Close()
 
-	available := -1 // fixed size
+	available, availablePvPOnly := -1, -1 // fixed size
 	if m.OnlinePlayers != nil && len(buckets) > 0 {
 		available = m.availablePlayers()
+		for _, b := range buckets {
+			if b.PvPOnly {
+				availablePvPOnly = m.availablePvPOnlyPlayers()
+				break
+			}
+		}
 	}
 	now := time.Now().UTC()
 	for _, b := range buckets {
 		// A running match with room comes first (backfill.go). Whoever it
 		// placed is out of the queue; the rest are counted again next tick.
-		if placed, err := m.backfill(b.GameMode, b.TierMin, b.FleetType); err != nil {
+		if placed, err := m.backfill(b.GameMode, b.TierMin, b.FleetType, b.PvPOnly); err != nil {
 			m.Log.WithError(err).Warn("backfill failed")
 		} else if placed > 0 {
 			continue
 		}
-		maxSize := m.PlayersPerMatch
-		if (b.GameMode == PvEGameMode || b.GameMode == HavocGameMode) && maxSize > pveTeamSize {
-			maxSize = pveTeamSize // one cooperative team
-		}
+		// The queue's teams times its team size (switches.go; PvE and Havoc
+		// are one cooperative team of 5 by default), within the overall cap.
+		overallCap, maxWait := m.Sizing()
+		maxSize := maxPlayersFor(b.GameMode, overallCap)
 		size := maxSize
-		if available >= 0 {
+		if avail := available; avail >= 0 {
+			if b.PvPOnly {
+				avail = availablePvPOnly
+			}
 			waited := time.Duration(0)
 			if t, ok := parseQueuedAt(b.Oldest); ok {
 				waited = now.Sub(t)
 			}
-			size = requiredMatchSize(b.Count, available, maxSize, waited, m.MaxWait)
+			size = requiredMatchSize(b.Count, avail, maxSize, waited, maxWait)
+		}
+		if b.PvPOnly {
+			size = pvpOnlyMatchSize(size)
 		}
 		if size < 1 || b.Count < size {
 			continue
 		}
-		if err := m.formMatchOfSize(b.GameMode, b.TierMin, b.FleetType, size); err != nil {
+		if err := m.formMatchOfSize(b.GameMode, b.TierMin, b.FleetType, size, b.PvPOnly); err != nil {
 			m.Log.WithError(err).WithFields(logrus.Fields{
 				"game_mode":  b.GameMode,
 				"tier_min":   b.TierMin,
 				"fleet_type": b.FleetType,
+				"pvp_only":   b.PvPOnly,
 				"size":       size,
 			}).Warn("form match failed")
 		}
@@ -786,6 +848,18 @@ func (m *Matchmaker) availablePlayers() int {
 		_ = rows.Close()
 	}
 	if rows, err := m.DB.Query(`SELECT s.user_id FROM match_slots s JOIN matches m ON m.id = s.match_id WHERE m.status='active'`); err == nil {
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				delete(set, normalizeUserID(id))
+			}
+		}
+		_ = rows.Close()
+	}
+	// Players waiting in the PvP-only pool never join a match with bots, so a
+	// /pvp queue must not wait for them (pvp_only.go; they have their own
+	// count, availablePvPOnlyPlayers).
+	if rows, err := m.DB.Query(`SELECT user_id FROM queue_entries WHERE status='waiting' AND pvp_only=1`); err == nil {
 		for rows.Next() {
 			var id string
 			if rows.Scan(&id) == nil {
@@ -956,13 +1030,33 @@ func substituteBrokenGameMode(queued string) string {
 	return queued
 }
 
+// EscalationGameMode is our own Team Deathmatch variant, run by
+// battle-server-mod: everyone starts as a fighter and unlocks light, medium
+// and then heavy ships and dreadnoughts by match score. The client has no
+// entry for it, so it takes over one of its queues: DN_ESCALATION_QUEUE names
+// the queued mode as the client sends it -- the Proving Grounds button sends
+// "BC" (live 2026-11-04: every Proving Grounds queue that day was mode=BC, and
+// TM, which the comments above call Proving Grounds, never appeared) -- whose
+// matches run as Escalation, on the TDM maps; unset, no queue does. The match
+// keeps the queued mode's record and teams (BC: all humans on team 1 against
+// bots).
+const EscalationGameMode = "Escalation"
+
+// IsEscalationQueue reports whether matches queued for this mode run as
+// Escalation.
+func IsEscalationQueue(queued string) bool {
+	q := EscalationQueue() // DN_ESCALATION_QUEUE or the dashboard (switches.go)
+	return q != "" && strings.EqualFold(q, queued)
+}
+
 // DefaultSpawnableGameMode is what DN_FORCE_GAME_MODE selects when it is set to
 // "1" or "on" rather than to a mode name. It is NOT applied by default -- see
 // runnableGameMode.
 const DefaultSpawnableGameMode = "TM"
 
 func (m *Matchmaker) formMatch(gameMode string, tierMin int, fleetType int) error {
-	return m.formMatchOfSize(gameMode, tierMin, fleetType, m.PlayersPerMatch)
+	players, _ := m.Sizing()
+	return m.formMatchOfSize(gameMode, tierMin, fleetType, players, false)
 }
 
 // queueEntry is one waiting player.
@@ -972,15 +1066,15 @@ type queueEntry struct {
 	Party  string
 }
 
-// waitingGroups is the waiting players for a mode, tier and fleet type, oldest
-// first, grouped by party: a squad (party_id, see squads.go) is placed whole
-// or not at all, and on one team.
-func (m *Matchmaker) waitingGroups(gameMode string, tierMin int, fleetType int) ([][]queueEntry, error) {
+// waitingGroups is the waiting players for a mode, tier, fleet type and pool
+// (PvP only or not), oldest first, grouped by party: a squad (party_id, see
+// squads.go) is placed whole or not at all, and on one team.
+func (m *Matchmaker) waitingGroups(gameMode string, tierMin int, fleetType int, pvpOnly bool) ([][]queueEntry, error) {
 	rows, err := m.DB.Query(`
 		SELECT id, user_id, party_id FROM queue_entries
-		WHERE status='waiting' AND game_mode=? AND tier_min=? AND fleet_type=?
+		WHERE status='waiting' AND game_mode=? AND tier_min=? AND fleet_type=? AND pvp_only=?
 		ORDER BY queued_at ASC, id ASC
-	`, gameMode, tierMin, fleetType)
+	`, gameMode, tierMin, fleetType, pvpOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -1010,8 +1104,8 @@ func (m *Matchmaker) waitingGroups(gameMode string, tierMin int, fleetType int) 
 	return groups, nil
 }
 
-func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int, size int) error {
-	groups, err := m.waitingGroups(gameMode, tierMin, fleetType)
+func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int, size int, pvpOnly bool) error {
+	groups, err := m.waitingGroups(gameMode, tierMin, fleetType, pvpOnly)
 	if err != nil {
 		return err
 	}
@@ -1054,6 +1148,11 @@ func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int
 		}
 		perTeam[team] += len(g)
 	}
+	// A PvP-only match has no bots, so it needs players on both teams: a
+	// squad alone (or the oldest party over the size) waits for opponents.
+	if pvpOnly && (perTeam[1] == 0 || perTeam[2] == 0) {
+		return nil
+	}
 
 	// Mark them as matched
 	for _, e := range entries {
@@ -1064,6 +1163,7 @@ func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int
 
 	// The mode the battle server is actually told to run, which is not always
 	// the one the player queued for. See runnableGameMode.
+	queuedMode := gameMode
 	runMode := runnableGameMode(gameMode)
 	if runMode != gameMode {
 		m.Log.WithFields(logrus.Fields{
@@ -1097,11 +1197,16 @@ func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int
 		}
 		pveMap = &GameMap{Name: ev.ID, Path: ev.MapPath}
 		launchMode = ev.HostMode
+	} else if IsEscalationQueue(queuedMode) {
+		launchMode = EscalationGameMode
+		m.Log.WithField("queued", queuedMode).Info("matchmaking: Escalation match (fighters first, ships by score)")
 	}
 
 	// Pick a map
 	maps := availableMaps
-	if modeMaps, ok := mapsByGameMode[gameMode]; ok {
+	if launchMode == EscalationGameMode {
+		maps = mapsByGameMode["TDM"] // it hosts a TDM
+	} else if modeMaps, ok := mapsByGameMode[gameMode]; ok {
 		maps = modeMaps
 	} else {
 		for _, pveMode := range []string{"Onslaught", "BC"} {
@@ -1131,7 +1236,16 @@ func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int
 	for i, e := range entries {
 		playerIDs[i] = e.UserID
 	}
-	serverIP, serverPort, instanceID, battleMatchID, err := m.requestGameInstance(launchMode, mapName, chosen.Path, playerIDs, fleetTierURLValue(fleetType))
+	// The team size goes to the battle server too: the mod fills each side
+	// with bots up to it (switches.go HostTeamSize, DNTeamSize).
+	hostTeamSize, hostMaxPlayers := HostTeamSize(queuedMode)
+	var extra []map[string]interface{}
+	if pvpOnly {
+		// No bots on either team (pvp_only.go). HostTeamSize always sends a
+		// PvP queue's team size, which the mod's DNTeamAI balance runs with.
+		extra = append(extra, map[string]interface{}{"team_ai": pvpOnlyTeamAI})
+	}
+	serverIP, serverPort, instanceID, battleMatchID, err := m.requestGameInstance(launchMode, mapName, chosen.Path, playerIDs, fleetTierURLValue(fleetType), hostTeamSize, hostMaxPlayers, extra...)
 	if err != nil {
 		// Rollback queue entries on failure
 		for _, e := range entries {
@@ -1165,8 +1279,8 @@ func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int
 		return fmt.Errorf("record match: %w", err)
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO matches(id,game_mode,map,server_ip,server_port,status,created_at,started_at,instance_id,battle_match_id,fleet_type) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		matchID, gameMode, mapName, serverIP, serverPort, "active", now, now, instanceID, battleMatchID, fleetType,
+		`INSERT INTO matches(id,game_mode,map,server_ip,server_port,status,created_at,started_at,instance_id,battle_match_id,fleet_type,pvp_only) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		matchID, gameMode, mapName, serverIP, serverPort, "active", now, now, instanceID, battleMatchID, fleetType, pvpOnly,
 	); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("insert match %s: %w", matchID, err)
@@ -1198,6 +1312,7 @@ func (m *Matchmaker) formMatchOfSize(gameMode string, tierMin int, fleetType int
 		"game_mode":   gameMode,
 		"tier_min":    tierMin,
 		"fleet_type":  fleetType,
+		"pvp_only":    pvpOnly,
 		"map":         mapName,
 		"players":     len(entries),
 		"server":      fmt.Sprintf("%s:%d", serverIP, serverPort),
@@ -1253,17 +1368,31 @@ func fleetTierURLValue(fleetType int) int {
 // battleMatchID is the control plane's own match id (dn-dedicated's
 // "match_id", passed to the battle server as -MatchID=); battle-server-mod
 // reports results under it. Empty from game-manager, which has none.
-func (m *Matchmaker) requestGameInstance(gameMode, mapName, mapPath string, players []string, fleetTier int) (ip string, port int, instanceID, battleMatchID string, err error) {
+func (m *Matchmaker) requestGameInstance(gameMode, mapName, mapPath string, players []string, fleetTier, teamSize, maxPlayers int, extra ...map[string]interface{}) (ip string, port int, instanceID, battleMatchID string, err error) {
 	spawn := map[string]interface{}{
 		"game_mode": gameMode,
 		"map":       mapName,
 		"map_path":  mapPath,
 		"players":   players,
 	}
+	// Extra spawn fields (custom rooms: team_ai, custom_match_mode).
+	for _, e := range extra {
+		for k, v := range e {
+			spawn[k] = v
+		}
+	}
 	// dn-dedicated turns this into ?FleetTier=<n> on the map URL. game-manager
 	// ignores unknown fields, so its matches stay Recruit.
 	if fleetTier != 0 {
 		spawn["fleet_tier"] = fleetTier
+	}
+	// dn-dedicated turns team_size into ?DNTeamSize=<n> (the mod fills each
+	// side with bots to it) and max_players into the host's player limit.
+	// Only for a team size set on the dashboard; otherwise the host keeps its
+	// own team size and limits.
+	if teamSize > 0 {
+		spawn["team_size"] = teamSize
+		spawn["max_players"] = maxPlayers
 	}
 	body, err := json.Marshal(spawn)
 	if err != nil {
@@ -1312,9 +1441,12 @@ func (m *Matchmaker) requestGameInstance(gameMode, mapName, mapPath string, play
 // address before any client is told it. With PUBLIC_HOST set it is a DNS name,
 // and the game has twice refused names where it expects an address:
 // -GatewayAddress ("Invalid address: <name>") and /play/lkg's serverHost (a
-// stack overflow right after lkg, 2026-09-27). Whether TRAVEL resolves a name
-// is not verified, so it is never asked to. Resolved per match, so a changed
-// outside IP is picked up without a restart.
+// stack overflow right after lkg, 2026-09-27). TRAVEL does resolve a name:
+// on 2026-11-09 the resolver failed five times ("server misbehaving" /
+// timeouts) and the name went out as the connect address; every player
+// logged in to all five hosts. So the name is a working fallback, not a
+// failure -- the warning below marks the resolver, not the match. Resolved
+// per match, so a changed outside IP is picked up without a restart.
 func battleServerIPv4(host string, log *logrus.Logger) string {
 	if host == "" || net.ParseIP(host) != nil {
 		return host
@@ -1349,9 +1481,19 @@ func battleServerIPv4(host string, log *logrus.Logger) string {
 // around the players (a proving-ground host filled T1 with 7 bots + the player
 // and T2 with 8), so a second human on team 2 would fight the first. PvP modes
 // alternate 1, 2.
+//
+// Onslaught is PvP (fixed 2026-11-23; it was listed as co-op on 2026-09-27,
+// a guess "not yet verified live"): two teams of players, each with its own
+// AI ships. Evidence: GameState_Onslaught_BP scores a PLAYER kill (7 points)
+// beside the creep kills; every creep spawn point carries a team
+// (YCreepNavigationSpawn m_spawnTeam +0x430) and the creep caps are per team
+// (GameInfo_Onslaught_BP smallMax 12 per team); YGameMode_Invasion's parent is
+// the TDM game mode; the client's game-mode row is 5 a side like TDM
+// (clientGameModeConfigs). With every human on team 1, the players of a 4-
+// and a 5-player Onslaught on 2026-11-23 all played on one side.
 func matchTeam(gameMode string, i int) int {
 	switch gameMode {
-	case "BC", "Onslaught", "TM", PvEGameMode, HavocGameMode:
+	case "BC", "TM", PvEGameMode, HavocGameMode:
 		return 1
 	}
 	return i%2 + 1
@@ -1379,4 +1521,37 @@ func (m *Matchmaker) StopInstance(instanceID string) error {
 		return fmt.Errorf("stop instance %s: control plane answered %d", instanceID, resp.StatusCode)
 	}
 	return nil
+}
+
+// CustomRoomMode is one game mode a custom room offers, with its maps.
+type CustomRoomMode struct {
+	Mode string
+	Maps []string
+	// Paths are the Maps' level paths, index for index. The lobby names a
+	// map by its path (see custom_rooms.go, customRoomWireMap).
+	Paths []string
+}
+
+// CustomRoomModes are the modes and maps a custom room offers: the PvP queue
+// modes on the maps their matches use (mapsByGameMode, else availableMaps),
+// plus Escalation on the TDM maps. GUESS: the original's custom room list is
+// unknown; this offers what the battle servers here can host.
+func CustomRoomModes() []CustomRoomMode {
+	entry := func(mode string, maps []GameMap) CustomRoomMode {
+		m := CustomRoomMode{Mode: mode, Maps: make([]string, 0, len(maps)), Paths: make([]string, 0, len(maps))}
+		for _, gm := range maps {
+			m.Maps = append(m.Maps, gm.Name)
+			m.Paths = append(m.Paths, gm.Path)
+		}
+		return m
+	}
+	var out []CustomRoomMode
+	for _, mode := range []string{"TDM", "TE", "TER", "PodTDM", "TurboTDM", "Onslaught"} {
+		maps, ok := mapsByGameMode[mode]
+		if !ok {
+			maps = availableMaps
+		}
+		out = append(out, entry(mode, maps))
+	}
+	return append(out, entry(EscalationGameMode, mapsByGameMode["TDM"]))
 }

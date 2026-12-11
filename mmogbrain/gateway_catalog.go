@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 )
 
 type gatewayCatalogEntitySeed struct {
@@ -57,6 +57,9 @@ type gatewayCatalogEntitySeed struct {
 	isNew                bool
 	gateIdentity         bool
 	bundleItems          []gatewayCatalogEntitySeed
+	// slim marks a per-class cosmetic offer, sent without the fields no
+	// catalog reader names (slimMarketEntity).
+	slim bool
 }
 
 func gatewayBootstrapPayload(playerID string, requestedCatalog string, playerDataReady bool) map[string]any {
@@ -75,11 +78,13 @@ func gatewayBootstrapPayload(playerID string, requestedCatalog string, playerDat
 		"starter_loadout_ids": starterLoadoutIDsForBootstrap(),
 	}
 	// Gp2CreditsConversion, Campaigns, CustomSettings and FoundersPackUrl are
-	// read by the catalog parser (0x142a34700) and were never sent. The
-	// conversion rate is the one with a visible effect: it is what the market's
-	// GP-to-credits exchange divides by, and it read 0 without this.
+	// read by the catalog parser (0x142a34700) and were never sent.
+	// CORRECTED 2026-11-22: Gp2CreditsConversion is not a rate. The client's
+	// rebuild writes that key itself, as the list of the virtual currency
+	// catalog's entity ids (the CREDIT PACKS tab, credit_packs.go), so this
+	// value is overwritten and never read. Kept only because it is harmless.
 	payload["Gp2CreditsConversion"] = gatewayGpToCreditsRate
-	payload["Campaigns"] = []any{}
+	payload["Campaigns"] = []any{} // rebuilt by the client from the entities' "discounts" (market_campaigns.go)
 	payload["CustomSettings"] = map[string]any{}
 	payload["FoundersPackUrl"] = ""
 	if catalog := gatewayRequestedCatalogCollection(playerID, requestedCatalog, playerDataReady); catalog != nil {
@@ -98,8 +103,17 @@ func gatewayBootstrapPayload(playerID string, requestedCatalog string, playerDat
 		// empty real-money catalog is fine. Bundles is the one that is
 		// length-checked (0 < count) and it is checked on "bundles", not here.
 		payload["entities"] = catalog["entities"]
-		payload["Items"] = catalog["Items"]
-		payload["ItemOffers"] = catalog["ItemOffers"]
+		// Items and ItemOffers are NOT sent (2026-11-04): the catalog rebuild
+		// (0x142A5C800) writes its own ItemOffers, Items, ForexOffers and
+		// Campaigns from the entities (SetArrayField at +0x91, +0x189,
+		// +0x273, +0x317 of the decompile), so ours were never read -- and
+		// they were two of the three copies of every item, ~2/3 of a 15.6 MB
+		// download. DN_CATALOG_DUPLICATES=1 sends them again, as does the
+		// DN_CATALOG_ENTITIES=empty debug mode (then they are the only copy).
+		if os.Getenv("DN_CATALOG_DUPLICATES") == "1" || os.Getenv("DN_CATALOG_ENTITIES") == "empty" {
+			payload["Items"] = catalog["Items"]
+			payload["ItemOffers"] = catalog["ItemOffers"]
+		}
 		payload["ForexOffers"] = catalog["ForexOffers"]
 	}
 	if requestedCatalog == "bundles" {
@@ -144,11 +158,13 @@ func gatewayRequestedCatalogCollection(playerID string, requestedCatalog string,
 	case "currency_catalog_real":
 		return gatewayCurrencyCatalogCollection(gatewayMarketEntities(gatewayCurrencyCatalogSeeds("RMT", "RMT"), playerDataReady))
 	case "currency_catalog_virtual":
-		// DN_BUNDLE_LISTING=0 sends it empty (no bundles in the Market).
+		// The GP-priced offers: the bundles (DN_BUNDLE_LISTING=0 leaves them
+		// out) and the credit packs of the CREDIT PACKS tab (credit_packs.go).
 		entities := []any{}
 		if os.Getenv("DN_BUNDLE_LISTING") != "0" {
 			entities = gatewayBundleListing(playerID, playerDataReady)
 		}
+		entities = append(entities, creditPackEntities(playerDataReady)...)
 		return map[string]any{
 			"entities":    entities,
 			"Items":       []any{},
@@ -602,6 +618,20 @@ func gatewayItemCatalogSeeds(playerID string) []gatewayCatalogEntitySeed {
 		starter[item.itemID] = item
 	}
 
+	// These entries DEFINE items (name, description, class, tier, price shown
+	// on a card); being listed here is not being for sale. In particular a
+	// weapon, ability or perk is listed in its shared form (middle byte 0xFF)
+	// with a credit price, and YA_PurchaseItem refuses that id ("not for
+	// sale", response_builders.go): a module is bought as its per-ship id,
+	// after research, through the research row's own path. That mismatch is
+	// deliberate (reviewed 2026-11-10) and not to be "fixed" from either side:
+	//   - dropping the entries removes definitions the client reads by id
+	//     (THEORY for which screens: not traced per entry; see
+	//     marketCatalogSellsCategory for the same caution);
+	//   - selling them is the hole closed on 2026-11-10 (any shared id for a
+	//     flat price, and a shared id passes the fitting check on every ship).
+	// No stock client has asked for one: every credit purchase stored on
+	// 2026-11-10 was a per-ship weapon/module id.
 	seeds := make([]gatewayCatalogEntitySeed, 0, len(marketItemLocalizationKeys))
 	emitted := map[int32]bool{}
 	for _, sourceID := range sortedMarketCatalogItemIDs() {
@@ -661,7 +691,7 @@ func gatewayItemCatalogSeeds(playerID string) []gatewayCatalogEntitySeed {
 			entityType:      "item",
 			itemType:        meta.itemType,
 			priceCurrencyID: "CR",
-			priceAmount:     gatewayMarketCreditPrice(meta.itemType, gatewayMarketItemTier(itemID)),
+			priceAmount:     techTreePriceOr(itemID, gatewayMarketCreditPrice(meta.itemType, gatewayMarketItemTier(itemID))),
 			quantity:        1,
 			hidden:          gatewayMarketItemIsDevelopmentAsset(meta.displayName),
 		}
@@ -724,8 +754,13 @@ func gatewayItemCatalogSeeds(playerID string) []gatewayCatalogEntitySeed {
 			seeds = append(seeds, seed)
 		}
 	}
-	// Cosmetics: see vanity_store.go.
-	for _, seed := range vanityCatalogSeeds(purchased) {
+	// Cosmetics: see vanity_store.go. Per-class offers for the classes the
+	// player owns a ship of.
+	var shipClasses []int32
+	if playerID != "" {
+		shipClasses = ownedShipClasses(playerID)
+	}
+	for _, seed := range vanityCatalogSeeds(purchased, shipClasses) {
 		if !emitted[seed.itemID] {
 			emitted[seed.itemID] = true
 			seeds = append(seeds, seed)
@@ -829,7 +864,7 @@ func researchedItemOfferSeeds(playerID string, owned map[int32]struct{}) []gatew
 			entityType:      "item",
 			itemType:        itemType,
 			priceCurrencyID: "CR",
-			priceAmount:     gatewayMarketCreditPrice(itemType, row.Tier),
+			priceAmount:     techTreePriceOr(id, gatewayMarketCreditPrice(itemType, row.Tier)),
 			quantity:        1,
 			hidden:          true,
 		}
@@ -1161,6 +1196,11 @@ func gatewayMarketEntity(seed gatewayCatalogEntitySeed, playerDataReady bool) ma
 	if entity["name"] == "" {
 		delete(entity, "name")
 	}
+	// A running sale (market_campaigns.go). Only when there is one: an empty
+	// "discounts" clears the entity's Market sections.
+	if d := campaignDiscounts(seed); d != nil {
+		entity["discounts"] = d
+	}
 	// The original store's catalog spelled an offer's text as objects keyed
 	// by locale ({"en": ..., "de": ...}), and the client still reads it so:
 	// the item converter takes the header and the bundle-name/locale tables
@@ -1218,18 +1258,80 @@ func gatewayMarketEntity(seed gatewayCatalogEntitySeed, playerDataReady bool) ma
 	// into ProvidedCredits ("CR") and ProvidedPoints ("SP"/"GP"); without it the
 	// client logged "Field currency was not found" for every bundle. GP is
 	// never listed: a bundle here grants none (see marketBundles).
+	//
+	// The array is NEVER empty. The Market's CREDIT PACKS tile list
+	// (0x140AB2CEB-0x140AB3195) lists every GP-priced entity of this catalog,
+	// bundles included, and when "currency" is an array (tree type 6,
+	// checked at 0x140AB2FF8) it copies element 0 (0x140AB300B ->
+	// 0x140332CC0) without checking the count: an empty array is a read of
+	// address 0. Verified from three uploaded minidumps (2026-11-23, 3/3 the
+	// same: EXCEPTION_ACCESS_VIOLATION at +0x332CD6, return address
+	// +0xAB3010), the hangar crash of 2026-11-20..23 when opening the
+	// Market's currency section. A bundle without credits lists 0 credits,
+	// the value the converter derived from the empty array anyway.
 	if seed.entityType == "bundle" {
-		included := []any{}
-		if seed.providedCredits > 0 {
-			included = append(included, map[string]any{"amount": seed.providedCredits, "currency_type": "CR"})
-		}
-		entity["currency"] = included
+		entity["currency"] = []any{map[string]any{"amount": seed.providedCredits, "currency_type": "CR"}}
 	}
 	if seed.grantedCurrency != "" {
 		entity["granted_currency_id"] = seed.grantedCurrency
 		entity["granted_currency_amount"] = seed.grantedAmount
 	}
+	if seed.slim {
+		slimMarketEntity(entity)
+	}
 	return entity
+}
+
+// slimMarketEntityFields are the entity fields no catalog reader names, dropped
+// from the per-class cosmetic offers (seed.slim, vanity_store.go). Those offers
+// are ~9000 of the ~10000 entities of a player who owns all 15 ship classes, and
+// at ~1.7 KB each they took digital_items_vc to 20.4 MB -- past the client's
+// HttpTimeout=180 (DefaultEngine.ini [HTTP], the WHOLE request) on one player's
+// link: 5/5 downloads cut at 184-187 s on 2026-11-04 evening, after 15.6 MB had
+// gone through in 3 s that morning, and with no catalog the tech tree showed
+// every price as 0 and nothing could be bought.
+//
+// None of these names is a literal anywhere in the catalog rebuild's call tree
+// (0x142A5C800 and its converters 0x142A7D7E0/0x142A7E1A0/0x142A81CA0/...),
+// FYItemData::Load (0x142A6D020) or FYItemOfferData::Load (0x142A6D760).
+// CurrencyAmount/CurrencyCode/CurrencySymbol/ImageURL are read only by
+// FYForexOfferData::Load (0x142A6BFF0, the currency packs), the rest by no JSON
+// reader at all. Ship and module offers keep every field: their prices are the
+// tech tree's, and the 2026-10-15 "entities" episode showed how easily those
+// break. ~1.7 -> ~1.0 KB per offer.
+var slimMarketEntityFields = []string{
+	"ActionAvailabilityIndex", "AdditionalTextArray",
+	"CategoryDescription", "CategoryIcon", "CategoryName", "ParentCategoryName",
+	"CurrencyAmount", "CurrencyCode", "CurrencySymbol", "Price",
+	"HasVeteranStatus", "HasVideoPreview", "IsHeroShip", "OnSale", "ImageURL",
+	"ItemStatsArray", "HeroShipStatsArray", "PreviousItemStatsArray",
+	"LoadoutID", "loadout_id", "ShipID", "ship_id", "Manufacturer",
+	"display_name", "item_id", "item_type", "entities", "entitlements",
+}
+
+// slimMarketEntity drops slimMarketEntityFields, and from each price the
+// spellings its readers do not use: they read PriceID (0x142A81CA0), amount and
+// currency_id (0x142A82350), currency (0x142A82880) and region_id (0x142A81A40),
+// not price_id or currency_code. CORRECTED 2026-11-05: "id" IS read (client
+// log, below) although the literal scan did not find it -- a two-letter key is
+// too common a literal to place by search, so a scan's "not read" is weakest
+// for short names.
+func slimMarketEntity(entity map[string]any) {
+	for _, key := range slimMarketEntityFields {
+		delete(entity, key)
+	}
+	if prices, ok := entity["prices"].([]any); ok {
+		for _, p := range prices {
+			if price, ok := p.(map[string]any); ok {
+				// Not "id": the market rebuild reads it from every price
+				// (7882 x "Field id was not found" + "Json Value of type
+				// 'Null' used as a 'String'", one per slimmed offer, client
+				// log 2026-11-05; it was put back the same day).
+				delete(price, "price_id")
+				delete(price, "currency_code")
+			}
+		}
+	}
 }
 
 func gatewayWeaponStatsArray(itemID int32) []any {
@@ -1362,10 +1464,11 @@ func techTreeShipClass(shipID int32) int32 {
 	return 0
 }
 
-// gatewayGpToCreditsRate is the divisor the market's GP-to-credits exchange
-// uses. The client reads it as "Gp2CreditsConversion" and had nothing to read,
-// leaving the exchange at 0. No authentic rate survives in the extracted game
-// data, so this is a chosen value: 1 GP buys 250 credits.
+// gatewayGpToCreditsRate is how many credits 1 GP buys in a credit pack
+// (credit_packs.go). (It was first sent as the catalog's
+// "Gp2CreditsConversion", which the client never reads -- see
+// gatewayBootstrapPayload.) No authentic rate survives in the extracted game
+// data; the first value was a chosen 250.
 // CHANGED 2026-10-01 to the documented rate: "500 GP = 52,500 Credits"
 // (patch 1.4.1 notes, via the Dreadnought wiki), i.e. 1 GP buys 105 credits.
 const gatewayGpToCreditsRate = 105
@@ -1390,11 +1493,15 @@ func gatewayMarketPriceID(seed gatewayCatalogEntitySeed) string {
 // and tier, on a doubling-per-tier curve. They are deliberately confined to
 // this one function so a real table can replace it without touching anything
 // else.
+//
+// Each type and tier can be changed on the admin dashboard
+// (market_pricing.go, keys ship_t1..5 and module_t1..5).
 func gatewayMarketCreditPrice(itemType string, tier int32) int32 {
 	var base int32
+	key := "module_t"
 	switch itemType {
 	case "ship", "loadout":
-		base = 25000
+		base, key = 25000, "ship_t"
 	case "weapon", "ability", "module":
 		base = 5000
 	case "bundle", "currency":
@@ -1408,7 +1515,7 @@ func gatewayMarketCreditPrice(itemType string, tier int32) int32 {
 	if tier > 5 {
 		tier = 5
 	}
-	return base << uint(tier-1)
+	return marketPrice(key+strconv.Itoa(int(tier)), base<<uint(tier-1))
 }
 
 // gatewayMarketItemIsDevelopmentAsset reports whether a catalog id is one of the

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,20 +35,49 @@ import (
 
 const credentialFileName = "account.json"
 
-// credentialServer is the filename-safe key of the server picked in the
-// launcher window; empty for the default server (account.json, as before).
-var credentialServer string
-
-// storedCredentials is what persists between launches. The password is never
-// kept -- only the refresh-able token and who it belongs to. The blob is
-// DPAPI-encrypted, so it is readable only by this Windows user.
+// storedCredentials is what persists between launches: the token and who it
+// belongs to, and the password only when the player ticked "Remember me"
+// (CHANGED 2026-11-14; before, it was never kept). The token lasts 24 hours
+// (auth-server handlers.go, jwt.Issue), so without the password the player
+// signs in again every day; with it the launcher signs in again by itself
+// (renewCredentials). The blob is DPAPI-encrypted, so it is readable only by
+// this Windows user.
 type storedCredentials struct {
 	Identifier string `json:"identifier"` // email or username, for display and re-login
 	Username   string `json:"username"`
 	UserID     string `json:"user_id"`
 	Token      string `json:"token"`
 	IssuedAt   string `json:"issued_at"`
+	Password   string `json:"password,omitempty"` // only with "Remember me"
 }
+
+// renewCredentials signs in again with a remembered password and saves the
+// new token. The password stays remembered.
+func renewCredentials(authURL string, old storedCredentials) (storedCredentials, error) {
+	if old.Identifier == "" || old.Password == "" {
+		return storedCredentials{}, errors.New("no remembered password")
+	}
+	creds, err := loginAccount(authURL, old.Identifier, old.Password)
+	if err != nil {
+		return storedCredentials{}, err
+	}
+	creds.Password = old.Password
+	if err := saveCredentials(creds); err != nil {
+		fmt.Printf("[!] Could not remember this sign-in (%v)\n", err)
+	}
+	return creds, nil
+}
+
+// unreachable reports whether a sign-in failed before the server answered
+// (no network, server down), as opposed to the server refusing it.
+func unreachable(err error) bool {
+	var ue *url.Error
+	return errors.As(err, &ue)
+}
+
+// credentialServer is the filename-safe key of the server picked in the
+// launcher window; empty for the default server (account.json, as before).
+var credentialServer string
 
 func credentialPath() (string, error) {
 	appData := os.Getenv("LOCALAPPDATA")
@@ -188,6 +218,42 @@ func registerAccount(authURL, username, email, password string) error {
 	return nil
 }
 
+// Password reset by email (auth-server handlers/email_reset.go): the server
+// mails an 8-digit code to the account's address, which then sets a new
+// password. Both answer with a message to show; the first says the same
+// whether or not an account uses the address.
+
+// requestPasswordResetCode asks the server to mail a reset code.
+func requestPasswordResetCode(authURL, email string) (string, error) {
+	return postAuthJSON(authBaseURL(authURL)+"/password/forgot", map[string]string{"email": email},
+		"If an account uses that address, a code is on its way.")
+}
+
+// resetPasswordWithCode sets a new password with a mailed code.
+func resetPasswordWithCode(authURL, email, code, password string) (string, error) {
+	return postAuthJSON(authBaseURL(authURL)+"/password/reset",
+		map[string]string{"email": email, "code": code, "password": password},
+		"Your password is changed. Sign in with the new one.")
+}
+
+// postAuthJSON posts body and returns the server's message (or okText).
+func postAuthJSON(endpoint string, body map[string]string, okText string) (string, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	resp, err := launcherHTTPClient().Post(endpoint, "application/json", bytes.NewReader(raw))
+	if err != nil {
+		return "", fmt.Errorf("could not reach the server (%v)", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("%s", serverMessage(payload, fmt.Sprintf("the server answered HTTP %d", resp.StatusCode)))
+	}
+	return serverMessage(payload, okText), nil
+}
+
 // loginAccount exchanges an identifier and password for a JWT. The identifier
 // may be the email or the username -- the server accepts either.
 func loginAccount(authURL, identifier, password string) (storedCredentials, error) {
@@ -205,7 +271,14 @@ func loginAccount(authURL, identifier, password string) (storedCredentials, erro
 	defer func() { _ = resp.Body.Close() }()
 
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 400 {
+	switch {
+	case resp.StatusCode >= 500:
+		// The server (or the gateway in front of it) failed: not the password
+		// (audit 2026-11-17: a 502 read "incorrect email or password").
+		return storedCredentials{}, fmt.Errorf("the server could not sign you in right now (HTTP %d); try again in a minute", resp.StatusCode)
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return storedCredentials{}, errors.New("too many sign-in attempts; wait a minute and try again")
+	case resp.StatusCode >= 400:
 		return storedCredentials{}, fmt.Errorf("%s", serverMessage(payload, "incorrect email or password"))
 	}
 

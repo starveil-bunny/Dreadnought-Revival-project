@@ -3,17 +3,21 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/sirupsen/logrus"
 )
@@ -157,11 +161,14 @@ func gatewayCatalogEntities(t *testing.T, payload map[string]any, key string) []
 func gatewayExpectedCatalogAliasCount(catalogKey string, alias string, entityCount int) int {
 	switch catalogKey {
 	case gatewayKeyItemCatalogReal, gatewayKeyItemCatalogVC:
-		// Items is the definition list and ItemOffers is what the store
-		// presents; the client's market grid and per-ship purchase data come
-		// from the offers, so both carry every entity.
+		// Items and ItemOffers are rebuilt by the client from the entities
+		// (0x142A5C800) and not sent (gatewayBootstrapPayload), unless a
+		// debug switch asks for them.
 		if alias == "Items" || alias == "ItemOffers" {
-			return entityCount
+			if os.Getenv("DN_CATALOG_DUPLICATES") == "1" || os.Getenv("DN_CATALOG_ENTITIES") == "empty" {
+				return entityCount
+			}
+			return 0
 		}
 	case gatewayKeyCurrencyVC:
 		// The virtual currency catalog is the Market's bundle listing: its
@@ -184,6 +191,16 @@ func gatewayJSONMap(t *testing.T, value any, field string) map[string]any {
 		t.Fatalf("%s has unexpected type %T", field, value)
 	}
 	return entry
+}
+
+// gatewayOptionalArrayLen is the length of an array field that may be absent
+// (Items/ItemOffers are only sent with a debug switch).
+func gatewayOptionalArrayLen(t *testing.T, payload map[string]any, field string) int {
+	t.Helper()
+	if v, ok := payload[field]; ok && v != nil {
+		return len(gatewayJSONArray(t, v, field))
+	}
+	return 0
 }
 
 func gatewayJSONArray(t *testing.T, value any, field string) []any {
@@ -251,11 +268,21 @@ func assertGatewayMarketIdentity(t *testing.T, entry map[string]any, fieldPrefix
 	if sku := gatewayJSONString(t, entry, "Sku"); strings.ContainsAny(sku, `/\."'`) {
 		t.Fatalf("%s Sku = %q, want client-safe non-asset identifier", fieldPrefix, sku)
 	}
-	itemID := gatewayJSONInt32(t, entry["item_id"], fieldPrefix+".item_id")
+	itemID := gatewayJSONInt32(t, gatewayEntityItemID(entry), fieldPrefix+".item_id")
 	entityID := gatewayJSONString(t, entry, "entity_id")
 	if entityID != strconv.Itoa(int(itemID)) {
 		t.Fatalf("%s entity_id = %q, want %d", fieldPrefix, entityID, itemID)
 	}
+}
+
+// gatewayEntityItemID is an entity's item id: "item_id", or "ItemID" on the
+// slimmed per-class cosmetic offers, which drop "item_id" (no catalog reader
+// names it; FYItemOfferData::Load reads ItemID -- see slimMarketEntity).
+func gatewayEntityItemID(entry map[string]any) any {
+	if id, ok := entry["item_id"]; ok {
+		return id
+	}
+	return entry["ItemID"]
 }
 
 func assertGatewayMarketMatchesOwned(t *testing.T, entry map[string]any, fieldPrefix string, owned gatewayOwnedItemIdentity) {
@@ -543,10 +570,10 @@ func TestGatewayBootstrapPayloadsStayStructurallyComplete(t *testing.T) {
 				}
 				nestedEntities := gatewayCatalogEntities(t, payload, tc.requestedKey)
 				for _, alias := range []string{"Items", "ItemOffers", "ForexOffers"} {
-					topLevelAlias := gatewayJSONArray(t, payload[alias], alias)
+					got := gatewayOptionalArrayLen(t, payload, alias)
 					wantCount := gatewayExpectedCatalogAliasCount(tc.requestedKey, alias, len(nestedEntities))
-					if len(topLevelAlias) != wantCount {
-						t.Fatalf("top-level %s count = %d, want %d for %s", alias, len(topLevelAlias), wantCount, tc.name)
+					if got != wantCount {
+						t.Fatalf("top-level %s count = %d, want %d for %s", alias, got, wantCount, tc.name)
 					}
 				}
 			}
@@ -565,7 +592,7 @@ func TestGatewayBootstrapPayloadsStayStructurallyComplete(t *testing.T) {
 					}
 				}
 				for _, alias := range []string{"Items", "ItemOffers", "ForexOffers"} {
-					got := len(gatewayJSONArray(t, payload[alias], alias))
+					got := gatewayOptionalArrayLen(t, payload, alias)
 					want := gatewayExpectedCatalogAliasCount(key, alias, len(gatewayCatalogEntities(t, payload, key)))
 					if got != want {
 						t.Fatalf("%s.%s count = %d, want %d in %s payload", key, alias, got, want, tc.name)
@@ -622,7 +649,7 @@ func TestGatewayBootstrapOwnedInventoryAlignsWithMarketEntities(t *testing.T) {
 					if entry["entity_type"] != "item" {
 						continue
 					}
-					itemID := gatewayJSONInt32(t, entry["item_id"], "catalog item.item_id")
+					itemID := gatewayJSONInt32(t, gatewayEntityItemID(entry), "catalog item.item_id")
 					owned, ok := ownedByItemID[itemID]
 					if !ok {
 						continue
@@ -1076,5 +1103,57 @@ func TestGatewayMarketOfferCarriesTheFieldsTheClientReads(t *testing.T) {
 		if gatewayMarketItemIsDevelopmentAsset(name) && entry["DoNotDisplayInStore"] != true {
 			t.Fatalf("development asset %q is displayed in the store", name)
 		}
+	}
+}
+
+// The market's gzip form is the client's own, not HTTP's: asked with
+// "Accept-Encoding: application/gzip", the reply is a raw gzip body under
+// "Content-Type: application/gzip" and no Content-Encoding. The client picks
+// its reader by that exact Content-Type (0x142AB32F0) and inflates the body
+// itself into a buffer of the gzip trailer's ISIZE (0x142ABC390); WinInet
+// never decodes. Asked without it, the reply stays plain JSON.
+func TestGatewayCatalogGzipIsTheClientsOwnForm(t *testing.T) {
+	claims := gatewayTestClaims()
+	resetGatewayPlayerDataReady(t, testGatewayUserID)
+	setGatewayPlayerDataReadyState(testGatewayUserID, true)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/catalog/digital_items_rmt", nil)
+	req.Header.Set("Accept-Encoding", "application/gzip")
+	rec := httptest.NewRecorder()
+	handleGWCatalog(rec, req, claims)
+	if got := rec.Header().Get("Content-Type"); got != "application/gzip" {
+		t.Fatalf("Content-Type = %q, want application/gzip (the client's decompress trigger)", got)
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("Content-Encoding = %q, want none", got)
+	}
+	raw := rec.Body.Bytes()
+	if len(raw) < 5 {
+		t.Fatalf("gzip body is %d bytes", len(raw))
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("gzip header: %v", err)
+	}
+	plain, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	if isize := binary.LittleEndian.Uint32(raw[len(raw)-4:]); int(isize) != len(plain) {
+		t.Fatalf("gzip ISIZE = %d, body inflates to %d: the client sizes its buffer by ISIZE", isize, len(plain))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		t.Fatalf("inflated body is not JSON: %v", err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/catalog/digital_items_rmt", nil)
+	rec = httptest.NewRecorder()
+	handleGWCatalog(rec, req, claims)
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("plain fetch Content-Type = %q, want application/json", got)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("plain fetch is not JSON: %v", err)
 	}
 }

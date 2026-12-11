@@ -44,24 +44,42 @@ func TestParseServerAddress(t *testing.T) {
 	}
 }
 
-// The picker always offers Default and This PC; added servers follow, and a
-// launcher whose default already IS this PC does not list it twice.
+// The picker always offers Default and This PC, then the list, then added
+// servers; a launcher whose default already IS this PC does not list it twice.
 func TestServerChoices(t *testing.T) {
-	defer func(c Config) { baseConfig = c }(baseConfig)
+	defer func(c Config, l serverList) { baseConfig, servers = c, l }(baseConfig, servers)
 	baseConfig = defaultConfig()
 	baseConfig.Server = "play.example.org"
-	s := launcherSettings{Servers: []savedServer{{Name: "Friend", Address: "friend.example"}, {Name: "dup", Address: thisPCAddress}}}
+	servers = serverList{Servers: []listedServer{
+		{ID: "eu", Name: "EU", Host: "eu.example", WebPort: 8443, GatewayPort: 1234, FirmamentPort: 5678, caDER: []byte{1}},
+		{ID: "us", Name: "US", Host: "us.example"},
+	}}
+	s := launcherSettings{Servers: []savedServer{{Name: "Friend", Address: "friend.example", WebPort: "8443"}, {Name: "dup", Address: thisPCAddress}}}
 	got := serverChoices(s)
-	if len(got) != 3 || got[0].id() != "" || got[1].Address != thisPCAddress || got[2].Name != "Friend" {
+	if len(got) != 5 || got[0].id() != "" || got[1].Address != thisPCAddress || got[2].id() != "list:eu" ||
+		got[3].id() != "list:us" || got[4].id() != "friend.example:8443" {
 		t.Fatalf("choices = %+v", got)
 	}
-	baseConfig.Server = thisPCAddress
-	if got := serverChoices(s); len(got) != 2 || got[1].Name != "Friend" {
-		t.Fatalf("with a this-PC default, choices = %+v", got)
+	cfg := configFor(got[2])
+	if cfg.Server != "eu.example" || cfg.WebPort != "8443" || cfg.GatewayPort != "1234" || cfg.FirmamentPort != "5678" ||
+		cfg.caFile != "" || cfg.caDER == nil || cfg.caSource != caSourceList || cfg.FirmamentHost != "" {
+		t.Fatalf("configFor(listed with CA) = %+v", cfg)
 	}
-	cfg := configFor(savedServer{Address: "friend.example", WebPort: "8443"})
+	// Listed without ca_cert: the CA is asked from the server and kept.
+	cfg = configFor(got[3])
+	if cfg.caFile == "" || cfg.caDER != nil || cfg.caSource != caSourceServer || cfg.GatewayPort != "65443" {
+		t.Fatalf("configFor(listed without CA) = %+v", cfg)
+	}
+	if k := got[3].key(); k != "list_us" {
+		t.Errorf("key = %q", k)
+	}
+	cfg = configFor(got[4])
 	if cfg.Server != "friend.example" || cfg.WebPort != "8443" || cfg.caFile == "" || cfg.FirmamentHost != "" {
-		t.Fatalf("configFor = %+v", cfg)
+		t.Fatalf("configFor(added) = %+v", cfg)
+	}
+	baseConfig.Server = thisPCAddress
+	if got := serverChoices(s); got[1].id() != "list:eu" {
+		t.Fatalf("with a this-PC default, choices = %+v", got)
 	}
 }
 

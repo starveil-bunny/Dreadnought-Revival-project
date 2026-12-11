@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 )
 
 const (
@@ -58,7 +58,7 @@ func credits(t *testing.T, pid string) int {
 }
 
 func TestVanityStoreListsEveryPublicCosmeticAtItsPrice(t *testing.T) {
-	seeds := vanityCatalogSeeds(map[int32]struct{}{vanityPaidEmblem: {}})
+	seeds := vanityCatalogSeeds(map[int32]struct{}{vanityPaidEmblem: {}}, nil)
 	if len(seeds) < 1000 {
 		t.Fatalf("%d cosmetics listed, want the ~1027 public-ready ones", len(seeds))
 	}
@@ -218,7 +218,7 @@ func TestPurchaseQuantityCannotOverflowThePrice(t *testing.T) {
 // real-money offer and the store showed 0.
 func TestCosmeticOfferIsPricedInTheClientsPremiumCurrency(t *testing.T) {
 	var seed gatewayCatalogEntitySeed
-	for _, s := range vanityCatalogSeeds(nil) {
+	for _, s := range vanityCatalogSeeds(nil, nil) {
 		if s.itemID == vanityPaidEmblem {
 			seed = s
 		}
@@ -238,11 +238,9 @@ func TestCosmeticOfferIsPricedInTheClientsPremiumCurrency(t *testing.T) {
 }
 
 // A cosmetic offer must carry the picture decoded from the client's own icon
-// texture, and must carry none where there is nothing to decode: the client
-// draws whatever it has for an offer with no image, and an invented picture
-// would be indistinguishable from the real one.
+// texture (data/vanity/VanityIcons.json).
 func TestCosmeticOffersCarryTheirOwnPicture(t *testing.T) {
-	seeds := vanityCatalogSeeds(map[int32]struct{}{})
+	seeds := vanityCatalogSeeds(map[int32]struct{}{}, nil)
 	find := func(id int32) map[string]any {
 		t.Helper()
 		for _, s := range seeds {
@@ -261,12 +259,9 @@ func TestCosmeticOffersCarryTheirOwnPicture(t *testing.T) {
 			t.Errorf("Isolation %s = %v, want %q", key, isolation[key], want)
 		}
 	}
-	// 419365113 "Venomous": m_icon is the item's own material, not a texture.
-	venomous := find(419365113)
-	for _, key := range []string{"full_image_url", "ImageURL", "ImgUrlL"} {
-		if venomous[key] != "" {
-			t.Errorf("Venomous %s = %v, want empty (nothing to decode)", key, venomous[key])
-		}
+	// 419365113 "Venomous": m_icon is its own decal texture (VAN_DCL_Venomous).
+	if got := find(419365113)["full_image_url"]; got != marketImagePath+"VAN_DCL_Venomous.png" {
+		t.Errorf("Venomous full_image_url = %v, want its own decal", got)
 	}
 	withPicture := 0
 	for _, s := range seeds {
@@ -280,5 +275,69 @@ func TestCosmeticOffersCarryTheirOwnPicture(t *testing.T) {
 	t.Logf("%d of %d cosmetic offers carry a picture", withPicture, len(seeds))
 	if withPicture == 0 {
 		t.Error("no cosmetic offer carries a picture")
+	}
+}
+
+// A cosmetic that fits every ship (a coating, decal or emblem) gets an offer
+// per ship class the player owns, keyed by its per-ship id: the customizer
+// only sells from such offers (0 coatings/decals/emblems ever bought from the
+// shared ones). Each references the shared item first and carries English
+// text only; the purchase charges the shared item's price.
+func TestAllShipCosmeticsGetPerClassOffers(t *testing.T) {
+	classes := []int32{1, 5}
+	const wildHunt = 385810656 // VAN_PN_Halloween001_DA, a coating
+	got := map[int32]gatewayCatalogEntitySeed{}
+	shared := 0
+	for _, s := range vanityCatalogSeeds(nil, classes) {
+		if campaignSeedItem(s) != wildHunt {
+			continue
+		}
+		if s.itemID == wildHunt {
+			shared++
+			continue
+		}
+		got[s.itemID] = s
+	}
+	if shared != 1 {
+		t.Fatalf("shared Wild Hunt offers: %d, want 1", shared)
+	}
+	if len(got) != len(classes) {
+		t.Fatalf("per-class Wild Hunt offers: %d, want %d", len(got), len(classes))
+	}
+	for _, c := range classes {
+		s, ok := got[shipVanityClientID(wildHunt, c)]
+		if !ok {
+			t.Fatalf("no offer for class %d", c)
+		}
+		if len(s.offerItemIDs) == 0 || s.offerItemIDs[0] != wildHunt {
+			t.Errorf("class %d offer references %v, want the shared item first", c, s.offerItemIDs)
+		}
+		if len(s.localizedName) > 1 {
+			t.Errorf("class %d offer carries %d languages", c, len(s.localizedName))
+		}
+		if p, _ := purchasePriceForItemChecked(s.itemID); p != s.priceAmount && p != s.priceAmount/2 {
+			t.Errorf("class %d offer shows %d, purchase charges %d", c, s.priceAmount, p)
+		}
+	}
+	// No owned classes, no per-class offers (the old behaviour).
+	for _, s := range vanityCatalogSeeds(nil, nil) {
+		if campaignSeedItem(s) == wildHunt && s.itemID != wildHunt {
+			t.Fatalf("per-class offer %d without owned classes", s.itemID)
+		}
+	}
+	// An owned one keeps its shared offer but gets no per-class copies: the
+	// customizer lists it without one, and they cost download time.
+	shared = 0
+	for _, s := range vanityCatalogSeeds(map[int32]struct{}{wildHunt: {}}, classes) {
+		if campaignSeedItem(s) != wildHunt {
+			continue
+		}
+		if s.itemID != wildHunt {
+			t.Fatalf("per-class offer %d for an owned cosmetic", s.itemID)
+		}
+		shared++
+	}
+	if shared != 1 {
+		t.Fatalf("shared offers for an owned cosmetic: %d, want 1", shared)
 	}
 }

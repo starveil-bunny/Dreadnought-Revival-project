@@ -14,16 +14,24 @@ package main
 //	new State 0  idle; with CancellingPlayerId/Name set, "Player %s canceled
 //	             match making!"
 //
-// So: the leader's YA_SquadEnterMatchmaking queues EVERY member as one party
+// So: the leader's YA_SquadEnterMatchmaking (only the leader's: a member's is
+// refused "not_squad_leader", operator 2026-11-10) queues EVERY member as one party
 // (queue_entries.party_id; the matchmaker places a party whole and on one
 // team) and pushes State 1 to all; a formed match pushes State 2; any
 // member's YA_LeaveMatchmaking, or a member leaving the squad, dequeues the
 // whole party and pushes State 0 naming them. The reply is read at the root:
-// result "ok", or "squad_not_in_waiting_state" (0x142A2B933).
+// result "ok", or "squad_not_in_waiting_state" (0x142A2B933), or
+// "invalid_fleet_type" -- OnSquadMatchmakingFailed (0x4BD280) shows the leader
+// "Matchmaking aborted / The selected fleet is not available for all squad
+// members". That one is sent when a member cannot field a fleet of the
+// squad's type (2026-11-11, see match_fleet.go): the State 1 lookup above
+// finds nothing on that member's client, which then stays on the fleet it
+// had -- a member without a Veteran fleet played a Veteran match on Recruit
+// ships.
 
 import (
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/matchmaker"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/matchmaker"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 )
@@ -48,6 +56,16 @@ func (h *squadHub) enterSquadMatchmaking(playerPID string, payload []byte) []byt
 		h.mu.Unlock()
 		return buildSquadEnterMatchmakingReply("squad_not_in_waiting_state")
 	}
+	// Only the leader queues the squad (operator 2026-11-10). GUESS: the
+	// result string -- the client reads "ok" and "squad_not_in_waiting_state"
+	// (0x142A2B933) and logs anything else as the reason.
+	if sq.leader != pid {
+		h.mu.Unlock()
+		logrus.WithFields(logrus.Fields{"player": pid, "squad": sq.id, "leader": sq.leader}).Info("squad: queue refused -- not the leader")
+		return buildSquadEnterMatchmakingReply("not_squad_leader")
+	}
+	squadID := sq.id
+	toCheck := append([]string(nil), sq.members...)
 	h.mu.Unlock()
 
 	// The same mode resolution as a solo queue (buildMmogEnterMatchmakingPayload).
@@ -60,6 +78,9 @@ func (h *squadHub) enterSquadMatchmaking(playerPID string, payload []byte) []byt
 	}
 	gameMode = matchmaker.NormalizeGameMode(gameMode)
 	database := currentMmogPlayerStateDB()
+	// The squad queues with its leader's /pvp-only or /pvp choice
+	// (queue_prefs.go; operator 2026-11-25).
+	pvpOnly := queueEntryPvPOnly(database, pid, gameMode)
 	fleetType := protocol.FirstInt32(payload, "FleetType")
 	if fleetType < 1 || fleetType > 3 {
 		fleetType = 1
@@ -68,17 +89,57 @@ func (h *squadHub) enterSquadMatchmaking(playerPID string, payload []byte) []byt
 		}
 	}
 
-	h.mu.Lock()
-	if sq = h.squadOf(pid); sq == nil || sq.state != 0 {
+	// Every member, the leader included, must be able to field a fleet of
+	// the squad's type: one their client was sent, with a ship in it.
+	//
+	// GUESS: which members the original server refused. The client's text
+	// says "not available for all squad members", and a member whose client
+	// was not sent the fleet does nothing on State 1 (verified), so a locked
+	// fleet is certain to be meant. An EMPTY fleet is refused the same way:
+	// the member could pick no ship, and "invalid_fleet_type" is the only
+	// refusal the squad failure handler explains to the leader (any other
+	// string is only logged).
+	//
+	// The members' fleets are read without h.mu (player state has its own
+	// locks and the database one connection), so the squad is looked at
+	// again afterwards and whoever joined meanwhile is checked too.
+	checked := map[string]bool{}
+	var members []string
+	for attempt := 0; ; attempt++ {
+		for _, m := range toCheck {
+			if reason := queueFleetProblem(m, fleetType); reason != "" {
+				logrus.WithFields(logrus.Fields{"player": pid, "squad": squadID, "member": m,
+					"mode": gameMode, "fleet_type": fleetType, "reason": reason}).
+					Warn("squad: queue refused -- a member cannot field the squad's fleet type")
+				return buildSquadEnterMatchmakingReply("invalid_fleet_type")
+			}
+			checked[m] = true
+		}
+		h.mu.Lock()
+		if sq = h.squadOf(pid); sq == nil || sq.state != 0 || sq.leader != pid {
+			h.mu.Unlock()
+			return buildSquadEnterMatchmakingReply("squad_not_in_waiting_state")
+		}
+		members = append([]string(nil), sq.members...)
+		toCheck = nil
+		for _, m := range members {
+			if !checked[m] {
+				toCheck = append(toCheck, m)
+			}
+		}
+		if len(toCheck) == 0 {
+			break // h.mu stays held: nobody unchecked is queued
+		}
 		h.mu.Unlock()
-		return buildSquadEnterMatchmakingReply("squad_not_in_waiting_state")
+		if attempt >= 2 {
+			return buildSquadEnterMatchmakingReply("squad_not_in_waiting_state")
+		}
 	}
-	members := append([]string(nil), sq.members...)
 	if database != nil {
 		for _, m := range members {
 			_, _ = database.Exec(`DELETE FROM queue_entries WHERE user_id=? AND status='waiting'`, m)
-			if _, err := database.Exec(`INSERT INTO queue_entries(id,user_id,game_mode,tier_min,tier_max,fleet_type,status,party_id) VALUES(?,?,?,?,?,?,'waiting',?)`,
-				uuid.New().String(), m, gameMode, 1, 5, fleetType, sq.id); err != nil {
+			if _, err := database.Exec(`INSERT INTO queue_entries(id,user_id,game_mode,tier_min,tier_max,fleet_type,status,party_id,pvp_only) VALUES(?,?,?,?,?,?,'waiting',?,?)`,
+				uuid.New().String(), m, gameMode, 1, 5, fleetType, sq.id, pvpOnly); err != nil {
 				_, _ = database.Exec(`DELETE FROM queue_entries WHERE party_id=?`, sq.id)
 				h.mu.Unlock()
 				logrus.WithError(err).WithField("squad", sq.id).Warn("squad: queue insert failed")
@@ -98,8 +159,8 @@ func (h *squadHub) enterSquadMatchmaking(playerPID string, payload []byte) []byt
 		h.push(m, buildSquadInfoPayload(&record))
 	}
 	logrus.WithFields(logrus.Fields{"player": pid, "squad": record.id, "members": len(members),
-		"mode": gameMode, "fleet_type": fleetType}).Info("squad: queued for matchmaking")
-	announceQueueStarted(gameMode, fleetType, len(members))
+		"mode": gameMode, "fleet_type": fleetType, "pvp_only": pvpOnly}).Info("squad: queued for matchmaking")
+	announceQueueStarted(gameMode, fleetType, len(members), pvpOnly)
 	return buildSquadEnterMatchmakingReply("ok")
 }
 
@@ -158,6 +219,16 @@ func (h *squadHub) matchFound(playerPID string) {
 		h.push(m, buildSquadInfoPayload(&record))
 	}
 	logrus.WithFields(logrus.Fields{"squad": record.id, "members": len(record.members)}).Info("squad: match found")
+}
+
+// armForMatch tells a player's connection to start watching for a match --
+// a custom room match its host has just started (custom_rooms.go). The
+// connection then pushes YA_ServerStarting and YA_Connect as for a queue.
+func (h *squadHub) armForMatch(playerPID string) {
+	pid := squadPID(normalizedPlayerStatePID(playerPID))
+	h.mu.Lock()
+	h.armed[pid] = true
+	h.mu.Unlock()
 }
 
 // takeArm reports whether a member's connection should start (1) or stop (-1)

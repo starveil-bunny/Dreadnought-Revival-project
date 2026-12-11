@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 	"github.com/sirupsen/logrus"
 )
 
@@ -89,30 +89,101 @@ func serverChatProfile() map[string]any {
 	})
 }
 
-// announce posts one Server line to everyone in the Global channel.
+// sendServerProfile gives this connection the Server sender's user.profile,
+// which fills the client's name cache so the Server's chat lines show their
+// name.
+//
+// Every user.profile whose guid is not the receiving player's own makes the
+// stock client log "LogYFirmament:Error: Failed to get current user profile"
+// (YFirmamentClient.cpp:0x406). Verified in the binary, 2026-11-18: the
+// "user.profile" callback (0x142AA1290) receives data.guid -- NOT data.profile,
+// as the comment on selfUserProfileEvent used to claim -- and 0x142AA9B60 logs
+// unless that guid equals the client's own id. The same guid is the key the
+// dispatcher (0x142A8DFA0) files the record under, so a profile cannot be both
+// cached for someone else and accepted by the callback; the error is the price
+// of every name cached for another player, and the log line is harmless (the
+// callback just returns).
+//
+// What can be avoided is repeating it. The cache lives as long as the
+// connection, so the profile goes out once per connection, not before every
+// automatic line (the online count alone is one every few minutes per player).
+// force re-sends it -- the answer to a user.whois for the Server GUID, which is
+// the client saying its cache has no entry. The flag is set only after the push
+// was queued, so a dropped one is retried with the next line.
+func (p *socialPeer) sendServerProfile(force bool) error {
+	p.mu.Lock()
+	sent := p.serverProfileSent
+	p.mu.Unlock()
+	if sent && !force {
+		return nil
+	}
+	if err := p.send(serverChatProfile()); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.serverProfileSent = true
+	p.mu.Unlock()
+	return nil
+}
+
+// announce posts automatic Server lines (online count, open queues) to
+// everyone in the Global channel, unless DN_SERVER_CHAT=0.
 func (h *socialHub) announce(text string) { h.announceIn(defaultChatChannels[0], text) }
 
-// announceIn posts text as Server lines to everyone in channel.
+// announceIn posts text as Server lines to everyone in channel, one notice
+// per line (a newline inside one chat message is not known to render). A
+// one-line text starts with the time in each player's own clock
+// (chatTimeStamp, player_clock.go); multi-line art stays unstamped so its
+// columns line up.
 func (h *socialHub) announceIn(channel, text string) {
 	if !serverChatEnabled() {
 		return
 	}
-	profile := serverChatProfile()
-	// One notice per line: a newline inside one chat message is not known to
-	// render (sendServerLine splits the same way).
+	lines := strings.Split(text, "\n")
+	now := time.Now()
+	sent := 0
+	for _, peer := range h.peersIn(channel) {
+		_ = peer.sendServerProfile(false)
+		stamp := ""
+		if len(lines) == 1 {
+			stamp = chatTimeStamp(peer.playerID, now)
+		}
+		for _, line := range lines {
+			_ = peer.send(chatMessageNotice("chat.channel.message", channel, serverChatEntry(), stamp+line))
+		}
+		sent++
+	}
+	logrus.WithField("recipients", sent).Info("server chat: " + text)
+}
+
+// serverLine posts Server lines to everyone in the Global channel and
+// returns how many it went to. The admin dashboard's messages use it
+// directly: DN_SERVER_CHAT turns off only the automatic lines.
+func (h *socialHub) serverLine(text string) int {
+	channel := defaultChatChannels[0]
 	var msgs []map[string]any
 	for _, line := range strings.Split(text, "\n") {
 		msgs = append(msgs, chatMessageNotice("chat.channel.message", channel, serverChatEntry(), line))
 	}
 	sent := 0
 	for _, peer := range h.peersIn(channel) {
-		_ = peer.send(profile)
+		_ = peer.sendServerProfile(false)
 		for _, m := range msgs {
 			_ = peer.send(m)
 		}
 		sent++
 	}
 	logrus.WithField("recipients", sent).Info("server chat: " + text)
+	return sent
+}
+
+// serverLineTo posts one Server line to one player only (the message of
+// the day).
+func serverLineTo(peer *socialPeer, text string) error {
+	if err := peer.sendServerProfile(false); err != nil {
+		return err
+	}
+	return peer.send(chatMessageNotice("chat.channel.message", defaultChatChannels[0], serverChatEntry(), text))
 }
 
 // --- online count ----------------------------------------------------------------
@@ -174,8 +245,11 @@ var serverChatModeNames = map[string]string{
 	"TDM": "Team Deathmatch",
 	// Ceres Awakens: the client's own name for PodTDM (GlobalUI
 	// UI_GameMode_CeresWakes; played on Space02 "Ryugu Haven", buff pods).
-	"PodTDM":    "Ceres Awakens",
-	"TurboTDM":  "Team Deathmatch",
+	"PodTDM": "Ceres Awakens",
+	// Turbo TDM: the client's own menu name (GlobalUI, the UI_Turbo_TDM game
+	// mode entry: "Turbo TDM", "Objective: Turbocharged Team Deathmatch").
+	// It was announced as "Team Deathmatch" until 2026-11-23 (operator report).
+	"TurboTDM":  "Turbo TDM",
 	"TE":        "Team Elimination",
 	"TER":       "Conquest",
 	"Territory": "Conquest",
@@ -194,8 +268,9 @@ var (
 )
 
 // serverChatQueueLine is the "queue started" announcement, or "" for a mode
-// nobody else can join (solo tutorial modes).
-func serverChatQueueLine(gameMode string, fleetType int32, partySize int) string {
+// nobody else can join (solo tutorial modes). A PvP-only queue (queue_prefs.go)
+// says so, and how to join it.
+func serverChatQueueLine(gameMode string, fleetType int32, partySize int, pvpOnly bool) string {
 	mode, ok := serverChatModeNames[gameMode]
 	if !ok {
 		return ""
@@ -204,6 +279,10 @@ func serverChatQueueLine(gameMode string, fleetType int32, partySize int) string
 	who := "A player is"
 	if partySize > 1 {
 		who = fmt.Sprintf("A squad of %d is", partySize)
+	}
+	if pvpOnly {
+		return fmt.Sprintf("%s searching for a PvP-only %s %s match (no bots). Type /pvp-only and queue with your %s fleet to play against them!",
+			who, fleet, mode, fleet)
 	}
 	return fmt.Sprintf("%s searching for a %s %s match. Queue with your %s fleet now to play together!",
 		who, fleet, mode, fleet)
@@ -220,24 +299,27 @@ func serverChatQueueLine(gameMode string, fleetType int32, partySize int) string
 // client's chat protocol has no delete or edit (chat.channel.notice/info/
 // message and chat.user.message only) -- so they buried the ones that were
 // still open (operator, 2026-10-03).
-func announceQueueStarted(gameMode string, fleetType int32, partySize int) {
+func announceQueueStarted(gameMode string, fleetType int32, partySize int, pvpOnly bool) {
 	if !serverChatEnabled() {
 		return
 	}
-	line := serverChatQueueLine(gameMode, fleetType, partySize)
+	line := serverChatQueueLine(gameMode, fleetType, partySize, pvpOnly)
 	if line == "" {
 		return
 	}
-	if serverChatQueueWaiting(gameMode, fleetType) > partySize {
+	if serverChatQueueWaiting(gameMode, fleetType, pvpOnly) > partySize {
 		return // others were already waiting: the queue had started before
 	}
 	delay := serverChatDuration("DN_SERVER_CHAT_QUEUE_DELAY", 8*time.Second)
 	go func() {
 		time.Sleep(delay)
-		if serverChatQueueWaiting(gameMode, fleetType) == 0 {
+		if serverChatQueueWaiting(gameMode, fleetType, pvpOnly) == 0 {
 			return // the match started already: nothing to join
 		}
 		key := gameMode + "/" + strings.ToLower(fleetTypeName(fleetType))
+		if pvpOnly {
+			key += "/pvp-only"
+		}
 		cooldown := serverChatDuration("DN_SERVER_CHAT_QUEUE_COOLDOWN", 2*time.Minute)
 		serverChatQueueMu.Lock()
 		if last, ok := serverChatQueueLast[key]; ok && time.Since(last) < cooldown {
@@ -250,15 +332,16 @@ func announceQueueStarted(gameMode string, fleetType int32, partySize int) {
 	}()
 }
 
-// serverChatQueueWaiting counts the players waiting in one queue.
-func serverChatQueueWaiting(gameMode string, fleetType int32) int {
+// serverChatQueueWaiting counts the players waiting in one queue (one pool:
+// PvP only or not).
+func serverChatQueueWaiting(gameMode string, fleetType int32, pvpOnly bool) int {
 	database := currentMmogPlayerStateDB()
 	if database == nil {
 		return 0
 	}
 	var waiting int
-	_ = database.QueryRow(`SELECT COUNT(*) FROM queue_entries WHERE status='waiting' AND game_mode=? AND fleet_type=?`,
-		gameMode, fleetType).Scan(&waiting)
+	_ = database.QueryRow(`SELECT COUNT(*) FROM queue_entries WHERE status='waiting' AND game_mode=? AND fleet_type=? AND pvp_only=?`,
+		gameMode, fleetType, pvpOnly).Scan(&waiting)
 	return waiting
 }
 
@@ -269,8 +352,8 @@ func serverChatOpenQueues() string {
 	if database == nil {
 		return ""
 	}
-	rows, err := database.Query(`SELECT game_mode, fleet_type, COUNT(*) FROM queue_entries WHERE status='waiting'
-		GROUP BY game_mode, fleet_type ORDER BY fleet_type, game_mode`)
+	rows, err := database.Query(`SELECT game_mode, fleet_type, pvp_only, COUNT(*) FROM queue_entries WHERE status='waiting'
+		GROUP BY game_mode, fleet_type, pvp_only ORDER BY fleet_type, game_mode, pvp_only`)
 	if err != nil {
 		return ""
 	}
@@ -279,13 +362,17 @@ func serverChatOpenQueues() string {
 	for rows.Next() {
 		var mode string
 		var fleet int32
+		var pvpOnly bool
 		var n int
-		if rows.Scan(&mode, &fleet, &n) != nil {
+		if rows.Scan(&mode, &fleet, &pvpOnly, &n) != nil {
 			continue
 		}
 		name, ok := serverChatModeNames[mode]
 		if !ok {
 			continue
+		}
+		if pvpOnly {
+			name += " PvP only"
 		}
 		parts = append(parts, fmt.Sprintf("%s %s (%d waiting)", fleetTypeName(fleet), name, n))
 	}

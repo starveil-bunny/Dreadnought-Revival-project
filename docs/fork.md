@@ -34,8 +34,7 @@ needs makensis, or the NSIS zip under wine (`NSIS_DIR`, default ~/.cache/nsis-dl
 battle-server-mod/build-linux.sh
 ```
 
-off switches: env var or `<name>.txt` beside the server exe
-- `DN_HOST_NO_HAVOC_DIRECTOR` / `dn_host_no_havoc_director.txt`
+switches: env var or `<name>.txt` beside the server exe; list in `battle-server-mod/README.md` ("Switches")
 
 ## havoc
 

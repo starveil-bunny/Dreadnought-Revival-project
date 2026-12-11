@@ -16,8 +16,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/matchmaker"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/matchmaker"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 	"github.com/gorilla/mux"
 )
 

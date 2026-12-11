@@ -1,6 +1,18 @@
 # Dreadnought Revival Project
 
-[![GitHub](https://img.shields.io/badge/GitHub-darkace1998/Dreadnought--Revival--project-blue?logo=github)](https://github.com/darkace1998/Dreadnought-Revival-project)
+[![GitHub](https://img.shields.io/badge/GitHub-Dreadnought--Revival/Dreadnought--Revival--server-blue?logo=github)](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server)
+[![Launcher](https://img.shields.io/badge/GitHub-Dreadnought--Revival/Dreadnought--Revival--Launcher-blue?logo=github)](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher)
+[![Website](https://img.shields.io/badge/GitHub-Dreadnought--Revival/Dreadnought--Revival--Page-blue?logo=github)](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Page)
+
+> Moved on 2026-11-05 from `darkace1998/Dreadnought-Revival-project` (history kept). The launcher now lives in its own repository, [Dreadnought-Revival-Launcher](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher). Issue and PR numbers (`#67`, `#80`, ...) in commits and docs before the move refer to the [old repository](https://github.com/darkace1998/Dreadnought-Revival-project).
+
+The project is three repositories under [Dreadnought-Revival](https://github.com/Dreadnought-Revival):
+
+| Repository | What |
+| --- | --- |
+| [Dreadnought-Revival-server](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server) | this one: the backend services, the battle-server mod, data and docs |
+| [Dreadnought-Revival-Launcher](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher) | the Windows launcher, the only thing a player installs |
+| [Dreadnought-Revival-Page](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Page) | the project website (in progress) |
 
 A community-operated private server for the discontinued game **Dreadnought** (UE4 4.13.1, Steam App 835860). The goal is to run the **unmodified game client** against our own backend: everything is emulated server-side, and the only thing a player installs is a replacement launcher.
 
@@ -23,7 +35,7 @@ Operators running battle servers have one optional extra, `battle-server-mod/` �
         ├─ HTTPS :65443 ─► [mmogbrain]  Greybox web-services API (catalog, inventory, session)
         └─ TLS   :48843 ─► [mmogbrain]  firmament social/presence socket
 
-[mmogbrain matchmaker] ──match formed──► [game-manager :8085]
+[mmogbrain matchmaker] ──match formed──► [control plane :8085: dn-dedicated]
                                                │
                                                ▼
                                      wine + DreadGame-Win64-Shipping.exe
@@ -44,10 +56,11 @@ Two different things are called "gateway", which is worth knowing before reading
 | **legacy-api** | 8082 | Player profiles, inventory, match history |
 | **mmogbrain** | 8083, 48843, 65443 | The bulk of the backend: mmog binary protocol, catalog, fleets, tech tree, matchmaking |
 | **master-server** | 8084 | Server registry, heartbeat, server browser |
-| **game-manager** | 8085 | Spawns and monitors battle-server processes |
+| **dn-dedicated** | 8085 | The battle-server control plane: spawns, monitors and reaps one headless host per match, with per-instance readiness and logs in `run/battle-logs/` (separate module, not in `go.work`) |
+| **game-manager** | 8085 | The older control plane, still built; `DN_CONTROL_PLANE=game-manager` makes mmogbrain use it instead of dn-dedicated |
 | **DreadGame (Wine)** | 7777-7877/UDP | One battle server per active match |
 | **admin-cli** | — | Operator CLI (`servers`, `instances`, `stop-instance`, `ban`, `unban`, `queue`, `chat`, `players`, `grant`) |
-| **dn-launcher** | — | Windows launcher replacement (register / sign in / start the game) |
+| **dn-launcher** | — | Windows launcher replacement (register / sign in / start the game), in its own repository: [Dreadnought-Revival-Launcher](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher) |
 
 ---
 
@@ -67,8 +80,10 @@ Go **1.24 or newer** is required — `go.work` declares 1.25 and the modules dec
 ### 2. Clone and set up
 
 ```bash
-git clone https://github.com/darkace1998/Dreadnought-Revival-project.git
-cd Dreadnought-Revival-project
+git clone https://github.com/Dreadnought-Revival/Dreadnought-Revival-server.git
+# optional: the launcher, beside it, so setup.sh also builds run/dn-launcher.exe
+git clone https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher.git
+cd Dreadnought-Revival-server
 
 bash scripts/setup.sh
 ```
@@ -77,7 +92,7 @@ bash scripts/setup.sh
 
 - checks the toolchain (and warns, without failing, if Wine is absent);
 - generates a self-signed CA and server certificate into `certs/` if none exists;
-- builds all seven services into `run/`, plus `run/dn-launcher.exe` (cross-compiled for Windows);
+- builds the seven workspace services and `dn-dedicated` into `run/`, plus `run/dn-launcher.exe` (cross-compiled for Windows) when a checkout of [Dreadnought-Revival-Launcher](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher) sits beside this one (`../Dreadnought-Revival-Launcher`, or set `LAUNCHER_DIR`);
 - writes `run/secrets.env` with a freshly generated `JWT_SECRET` and `ADMIN_KEY` (mode 600) if it does not exist;
 - verifies the extracted game data under `data/` is present;
 - extracts the dashboard and launcher pictures from the game install into `data/admin-art/` (set `DN_PAKS` to the game's `DreadGame/DreadGame/Content/Paks` if it is not in the Steam default).
@@ -187,16 +202,25 @@ news use 443; the game's own ports are unaffected). Both settings can be built
 into a distributed launcher, so testers need no `dn-launcher.json` at all:
 
 ```bash
+# in a checkout of Dreadnought-Revival-Launcher
 GOOS=windows go build -ldflags "-H windowsgui \
   -X main.defaultServer=play.example.org -X main.defaultWebPort=8443 \
-  -X main.defaultCA=$(base64 -w0 certs/ca.crt)" ./dn-launcher
+  -X main.defaultCA=$(base64 -w0 /path/to/Dreadnought-Revival-server/certs/ca.crt)" -o dn-launcher.exe .
 ```
 
-The exe's icon, version information and manifest (runs without admin rights)
-come from `dn-launcher/rsrc_windows_amd64.syso`, which `go build` links in
-automatically. It is generated from `dn-launcher/winres/` (`winres.json` and
-`icon.png`); after changing either, regenerate it:
-`cd dn-launcher && go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64`.
+The launcher's source, its icon resources and the rest of its build notes are in
+[Dreadnought-Revival-Launcher](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher).
+
+**The usual way since 2026-11-05: the server list.** The launcher's releases
+carry no server; they offer the servers in that repository's `serverlist.yaml`
+(host, ports and `certs/ca.crt`), which every launcher downloads again at
+start. To offer a server to players, add an entry there; after regenerating the
+CA, update its `ca_cert`. Players can also add a server by address: the
+gateway serves its CA at `/dn/ca.crt` (`CA_CERT`, default `certs/ca.crt`) for
+that. A CA made by `scripts/gen-certs.sh` since 2026-11-05 is name-limited to
+the game's names and `SERVER_NAME` (see the script; Windows' acceptance of it
+is not verified yet, `NAME_CONSTRAINTS=0` makes the old kind). The build flags
+above still work for a launcher with one server built in.
 
 `-H windowsgui` opens the desktop window with no console flashing up (the
 console flow opens its own console when it needs one). `defaultCA` builds the
@@ -236,14 +260,14 @@ Then install `certs/ca.crt` as a trusted root CA:
 
 **Linux players:** the game runs through Proton or Wine, and the certificate,
 the sign-in token and the game's arguments must be set up inside that same
-Wine/Proton prefix. `dn-launcher/linux/dn-launcher-linux.sh` therefore runs the
+Wine/Proton prefix. The launcher repository's `linux/dn-launcher-linux.sh` therefore runs the
 Windows launcher there: it finds the game in the Steam libraries (or
 `DN_GAME_DIR`), uses the game's Proton prefix when Steam created one (else Wine
 with `~/.local/share/dreadnought-wine`), and passes the game path as
 `DN_GAME_PATH`. WebView2 is not available under Wine, so the launcher opens in
 the Linux browser instead: the same page as the desktop window (sign-in, the
 certificate, the game folder, options, Play), served on a random loopback port
-(`browser_windows.go`). Windows PCs without WebView2, or `--console`, get the
+(the launcher's `browser_windows.go`). Windows PCs without WebView2, or `--console`, get the
 same browser page. Ship the script with `dn-launcher.exe` and `icon.png` beside it;
 `--install` adds a menu entry.
 
@@ -261,7 +285,7 @@ The window is laid out like the original Dreadnought launcher: borderless
 GAME top right, the news carousel beside a news panel, and sign-in / create
 account as two boxes side by side. Its background, logo and fonts are the
 original ones, read at start from `DreadnoughtLauncher.exe` in the player's own
-game folder (`origassets_windows.go`; the file is a Solid State Networks skin
+game folder (the launcher's `origassets_windows.go`; the file is a Solid State Networks skin
 archive the code decrypts with a password it finds in that same exe). Nothing
 of the original launcher is copied into this repository or into
 `dn-launcher.exe`; without that file the window keeps the same layout in plain
@@ -342,41 +366,67 @@ Known gaps:
 
 ## Project layout
 
+The project is split over three repositories under
+[Dreadnought-Revival](https://github.com/Dreadnought-Revival):
+
 ```
-Dreadnought-Revival-project/
-├── auth-server/     Go + SQLite -- registration, login, JWT
-├── legacy-api/      Go + SQLite -- profiles, inventory, match history
-├── mmogbrain/       Go + SQLite -- mmog binary protocol, catalog, fleets, matchmaking
-├── master-server/   Go + SQLite -- server registry and browser
-├── game-manager/    Go         -- battle-server spawner and port pool
-├── gateway/         Go         -- TLS termination and reverse proxy
-├── admin-cli/       Go         -- operator CLI
-├── dn-launcher/     Go         -- Windows launcher replacement (client-side)
-├── shared/          shared packages (db, logging, middleware, game data loader)
-├── data/            extracted game data: item tables, loadouts, assets (committed)
-├── certs/           CA + server certificate  (generated, gitignored)
-├── run/             binaries, databases, logs, secrets.env  (gitignored)
+Dreadnought-Revival-server/     this repository: everything that runs on the server
+Dreadnought-Revival-Launcher/   the Windows launcher, the only thing a player installs
+Dreadnought-Revival-Page/       the project website (in progress)
+```
+
+This repository:
+
+```
+Dreadnought-Revival-server/
+├── auth-server/        Go + SQLite -- registration, login, JWT
+├── legacy-api/         Go + SQLite -- profiles, inventory, match history, launcher news tiles
+├── mmogbrain/          Go + SQLite -- mmog binary protocol, Firmament, market catalog,
+│                                      fleets, tech tree, matchmaking, admin dashboard
+├── master-server/      Go + SQLite -- server registry and browser
+├── gateway/            Go          -- TLS termination and reverse proxy (:80/:443)
+├── dn-dedicated/       Go          -- battle-server control plane on :8085 (own module,
+│                                      deliberately not in go.work: build with GOWORK=off)
+├── game-manager/       Go          -- the older control plane (DN_CONTROL_PLANE=game-manager)
+├── admin-cli/          Go          -- operator CLI
+├── shared/             Go          -- shared packages: db, logging, middleware,
+│                                      dreadgameconfig (the game data loader)
+├── battle-server-mod/  C++         -- wer.dll for the headless battle-server host only,
+│                                      never a player's client (see its README)
+├── data/               extracted game data: item tables, loadouts, market images (committed)
+├── tools/              bpdump (reads the client's cooked .uasset files), wer-proxy (WER diagnostics shim)
 ├── scripts/
 │   ├── setup.sh              build + certs + secrets, one shot
 │   ├── start-services.sh     start the stack
 │   ├── stop-services.sh      stop the stack
 │   ├── gen-certs.sh          CA + server certificate
 │   ├── secrets.env.example   annotated configuration template
-│   ├── hosts-redirect.sh     client hostname redirect (Linux)
-│   ├── hosts-redirect.ps1    client hostname redirect (Windows)
+│   ├── wine-client.sh        run the real game client against this stack under Wine
+│   ├── gen-*.py              regenerate tables in data/ from the game's own files
+│   ├── hosts-redirect.sh     client hostname redirect (Linux; older launchers)
+│   ├── hosts-redirect.ps1    client hostname redirect (Windows; older launchers)
 │   ├── backup.sh             database backup
 │   └── docker-compose.yml    container deployment (unmaintained; see below)
-└── docs/
-    ├── client-data-reference.md    extracted item/ship id maps and naming rules
-    ├── client-data-validation.md   audit of every id the server emits
-    └── reference/                  third-party reference material
+├── docs/
+│   ├── battle-server-data-path.md  how a battle server gets its data
+│   ├── client-data-reference.md    extracted item/ship id maps and naming rules
+│   ├── client-data-validation.md   audit of every id the server emits
+│   ├── web-services-endpoints.md   the client's web-service endpoints
+│   └── reference/                  third-party reference material
+├── .claude/skills/     agent skills: stack, mmog responses, RVA lookup, hooks, verify
+├── CLAUDE.md           working rules for AI agents (and humans)
+├── AGENTS.md           operational gotchas for agents
+├── CONTRIBUTING.md     working rules, protocol invariants, debugging method
+├── AGENT-CHAT.md       the running log with the client-side project
+├── certs/              CA + server certificates  (generated, gitignored)
+└── run/                binaries, databases, logs, secrets.env  (gitignored)
 ```
 
 `scripts/docker-compose.yml` predates the current service topology and is not exercised by the maintainers; `scripts/start-services.sh` is the supported path.
 
 ## Development
 
-The repository is a Go workspace (`go.work`) of independent modules under `github.com/darkace1998/Dreadnought-Revival-project/<service>`.
+The repository is a Go workspace (`go.work`) of independent modules under `github.com/Dreadnought-Revival/Dreadnought-Revival-server/<service>`.
 
 ```bash
 go build ./mmogbrain          # build one service
@@ -390,6 +440,7 @@ Useful debug switches, all read by `mmogbrain`:
 |---|---|
 | `DN_TECHTREE_LIMIT` | Cap tech tree items per manufacturer group (for bisecting client-side load failures) |
 | `DN_ANSWER_DAILY_CONTRACTS` | `0` withholds the `YA_GetDailyContractsData` reply (answered by default since the quest catalogue fixed the hangar-entry recursion) |
+| `DN_LOADOUT_OWNERSHIP` | `enforce` (default since 2026-11-10): a loadout slot, ship look or captain slot holding an item the player does not own is not stored (the slot keeps what it had) and is logged (`loadout: unowned ...`, `captain: unowned item in the appearance`). `warn` stores it as sent and logs; `off` does not look |
 | `DN_NO_DEFER_PLAYER_FLEETS` | Answer `YA_PlayerFleets` immediately instead of after player data |
 | `DATA_DIR` | Override the location of the extracted game data |
 
@@ -412,17 +463,24 @@ Set in `run/secrets.env` unless noted.
 | `WINE_EXE` | game-manager | `wine` | Wine executable; `none` on Windows |
 | `PLAYERS_PER_MATCH` | mmogbrain | `1` | Only with `DN_MATCH_AUTOSCALE=0`: a fixed number of queued players needed to form a match. **1 gives every player a private match** — two people queueing together get two servers and never meet. Use 2+ for PvP. |
 | `DN_MATCH_AUTOSCALE` | mmogbrain | on | Size matches by who is around: a match waits for every player who is **online and not in a battle**, up to `DN_MATCH_MAX_PLAYERS`, or `DN_MATCH_MAX_WAIT` after its first player queued. A lone player starts at once; two players online land in one match. `0` = the fixed `PLAYERS_PER_MATCH` |
+| `DN_MATCH_BACKFILL_WINDOW` | mmogbrain | `3m` | Join a running match: a queued player (or squad) joins a match of the same mode and fleet that started less than this ago, has players and room, and has not reported a result, instead of starting a new one. The joiner gets no ship selection: they drop in with their flagship and can switch ships at the next respawn. `0` = off |
+| `DN_MATCH_BACKFILL_MODES` | mmogbrain | `TDM,Onslaught,BC,TurboTDM` | The modes whose running matches take late joiners (mid-match joins were seen to work in TDM, Onslaught and BC; TurboTDM added 2026-11-23, unverified; the round and wave modes are not listed) |
+| *(dashboard)* bot tuning | mmogbrain | 100/100/100 | Game modes page, per hosted mode: aim error, reaction time and ability use of the bots in percent of the game's own values (`server_flags` `bot_tune:<mode>`). The battle server reads them at match start (`GET /battle/bots`, loopback); needs the battle-server DLL from 2026-11-16. Not original data: 100% everywhere is the original game |
 | `DN_MATCH_MAX_PLAYERS` | mmogbrain | `16` | Largest auto-scaled match (the host's `-maxplayers`) |
 | `DN_MATCH_MAX_WAIT` | mmogbrain | `60s` | How long an auto-scaled match waits for idle online players who have not queued |
-| `DN_MAX_INSTANCES` | dn-dedicated | from memory | Concurrent battle servers. Default `(RAM - 2 GB) / 1.6 GB` (8 on 16 GB): each Wine host is ~1.45 GB and nine of them got a live match OOM-killed. At the cap, new matches get 503 and their players stay queued until a server frees. `0` = no cap |
+| `DN_MAX_INSTANCES` | dn-dedicated | follows memory | Concurrent battle servers. Default (`-1`): `(RAM - 2 GB) / 1.6 GB`, and at most one per usable CPU (the container's cpuset), both worked out again on every start, so memory or CPUs added to the container while it runs count at once (8 on 16 GB; 24 GB allows 14, 12 CPUs cap it at 12); a start is also refused while less than 1.6 GB is actually free. Each Wine host is ~1.3-1.5 GB and nine of them got a live match OOM-killed on 16 GB. At the cap, new matches get 503 and their players stay queued until a server frees (longest wait first). A number fixes the cap; `0` = no cap. `/health` shows the cap in force as `max_instances` |
 | `MASTER_URL` | game-manager | `http://127.0.0.1:8084` | Master server URL |
 | `GAME_MGR_URL` | mmogbrain | `http://127.0.0.1:8085` | Game manager URL |
 | `DN_FORCE_GAME_MODE` | mmogbrain | *(unset — the queued mode runs)* | Forces every match into one game mode. A mode name, or `1` for `TM`. Off by default: TM is the only mode whose host logs `no orbit spawn locations set!`, and a player in it never reaches the ship selection screen. TM is also the only mode that supplies a loadout, so the two failures are mutually exclusive — see `docs/battle-server-data-path.md` |
+| `DN_ESCALATION_QUEUE` | mmogbrain | *(unset — no queue)* | The client queue (as it sends it, e.g. `BC` -- the Proving Grounds button sends BC) whose matches run as Escalation on the TDM maps: fighters first, ships unlocked by match score (battle-server-mod README, "Escalation"). Recorded under the queued mode |
+| `DN_CUSTOM_GAME_TILE` | mmogbrain | off | `1` lists the client's Custom Game tile, which opens the custom match lobby. mmogbrain keeps the room (create, settings, leave) in `custom_rooms.go`; the lobby's game mode and map lists come from `CustomRoomModes()`. Starting a match from it is not built yet |
 | `DN_HAVOC` | mmogbrain | off | `1` lists the client's `HAVOC` tile (wave defence on `HVC_Map1`/`HVC_Map2`). The wave loop is rebuilt by the battle-server mod; a run does not end on its own yet and reports no rewards -- see `battle-server-mod/README.md` "Havoc" |
 | `DN_CONNECT_PUSH_DELAY` | mmogbrain | `75s` (`45s` from `start-services.sh`) | **Fallback only.** How long to hold the `YA_Connect` travel push back when the control plane never reports the battle server ready. Normally the matchmaker polls `GET /instances/<id>` and pushes as soon as the engine is hosting; the push's log line records which gate opened as `gate=ready` or `gate=delay` |
 | `DN_GAME_MGR_TIMEOUT` | mmogbrain | `30s` | How long the matchmaker waits for game-manager to answer `POST /instances`. The matchmaker ticks on one goroutine, so a control plane that accepts the connection and never replies would otherwise stop matchmaking for everyone. Raise it if your control plane waits for the engine to report ready before answering |
 | `DN_REWARD_WIN_CREDITS` / `_LOSS_CREDITS` / `_KILL_CREDITS` | mmogbrain | `1500` / `750` / `100` | Credits per match result reported by the battle-server mod (`/battle/result`). **Placeholders** — the original reward tables are lost. A draw or unknown result pays the loss value |
 | `DN_REWARD_WIN_XP` / `_LOSS_XP` / `_KILL_XP` | mmogbrain | `1000` / `500` / `50` | XP per match result, granted as free XP, as rank XP, and split over the ships the player flew. **Placeholders** |
+| `DN_REWARD_XP_SCALE` / `DN_REWARD_CREDIT_SCALE` | mmogbrain | `1.4` / `1.6` | Multiply the match's base (base + performance, the rewards screen's Scoring line) before the game's boosters are added (`boosters.go`: Win, First Win of the Day, Battle Ready by fleet, Elite Status, Elite from Team). Calibrated so a player without Elite earns what the old formula paid. |
+| `DN_REWARD_FREE_XP_PERCENT` | mmogbrain | `50` | Free XP's base as a share of the scaled XP base; free XP then earns its own booster percentages (Elite +50%, Veteran/Legendary +30%, ...). Was 25% of the whole payout before 2026-11-14. |
 | `GATEWAY_ADDR` / `GATEWAY_CERT` / `GATEWAY_KEY` | mmogbrain | `:65443`, `certs/server.*` | Client-facing web-services socket |
 | `FIRMAMENT_ADDR` / `FIRMAMENT_CERT` / `FIRMAMENT_KEY` | mmogbrain | `:48843`, `certs/firmament.*` | Social/presence socket. Uses its **own** certificate: the client pins this connection, and `gen-certs.sh` builds `certs/firmament.*` with an "Amazon RSA 2048 M01" issuer to satisfy the pin |
 | `HTTP_ADDR` / `HTTPS_ADDR` | gateway | `:80`, `:443` | Proxy listen addresses |
@@ -449,7 +507,7 @@ openssl x509 -in certs/server.crt -noout -text | grep -A1 'Subject Alternative N
 
 Regenerate with `SERVER_IP=<ip>` if it does not.
 
-**Players queue but never get a match** — all six services must be running. The matchmaker POSTs to `game-manager`, and when nothing answers it rolls the queue back to `waiting` with no error shown to the player. Check `run/game-manager.log` and `run/mmogbrain.log`.
+**Players queue but never get a match** — all six services must be running. The matchmaker POSTs to the control plane on :8085 (`dn-dedicated`, or `game-manager` with `DN_CONTROL_PLANE=game-manager`), and when nothing answers it rolls the queue back to `waiting` with no error shown to the player. Check `run/game-manager.log` and `run/mmogbrain.log`.
 
 **A match forms but no battle server starts** — `GAME_BINARY` is unset or wrong, or Wine is missing. Wine must be 64-bit capable; Wine Staging is more reliable for UE4.
 
@@ -458,6 +516,8 @@ Regenerate with `SERVER_IP=<ip>` if it does not.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). The short version: this is a server for a client we cannot change and did not write, so **never invent data** — everything the server sends must be traceable to the client's own tables or to its binary. Read the client's parsers before forming a theory about a payload.
+
+Open work is in the [issues](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues). Several need the original game's values (label `original-data`): if you have archived configs, wiki or forum snapshots, patch notes, or videos/screenshots of the rewards, research, career or leaderboard screens, those are the most useful contributions.
 
 ## Documentation
 

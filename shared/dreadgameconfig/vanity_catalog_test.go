@@ -99,10 +99,10 @@ func TestVanityIconsComeFromTheClientsOwnTexture(t *testing.T) {
 	if got := VanityIconFile(385810556); got != "UI_Vanity_Coating.png" {
 		t.Errorf("Isolation icon = %q, want UI_Vanity_Coating.png", got)
 	}
-	// A decal whose m_icon is the item's own material under VanityItems/, not a
-	// Texture2D: no picture.
-	if got := VanityIconFile(419365113); got != "" {
-		t.Errorf("Venomous decal icon = %q, want none (its m_icon is not a texture)", got)
+	// A decal's m_icon is its own texture under VanityItems/.../Textures/ (the
+	// extractor reads it from the paks since 3afbac5).
+	if got := VanityIconFile(419365113); got != "VAN_DCL_Venomous.png" {
+		t.Errorf("Venomous decal icon = %q, want VAN_DCL_Venomous.png", got)
 	}
 	withIcon, without := 0, 0
 	for _, v := range VanityItems() {
@@ -122,5 +122,16 @@ func TestVanityIconsComeFromTheClientsOwnTexture(t *testing.T) {
 	t.Logf("%d cosmetics have a picture, %d do not", withIcon, without)
 	if withIcon < 1100 {
 		t.Errorf("only %d cosmetics have a picture; the paks carry one for far more", withIcon)
+	}
+}
+
+// Standard Issue is every captain's starting outfit, so it is free and still
+// listed; the other template outfits are not free.
+func TestStandardIssueOutfitIsFree(t *testing.T) {
+	for id, want := range map[int32]bool{872349706: true /*Body_Male_01*/, 872349703: true /*Body_Female_01*/, 872349707: false /*Body_Male_02*/, 872349704: false /*Body_Female_02*/} {
+		v, ok := VanityItemByID(id)
+		if !ok || VanityItemIsFree(v) != want || !VanityItemIsSold(v) {
+			t.Errorf("item %d (%s): known=%v free=%v sold=%v, want free=%v and sold", id, v.Name, ok, ok && VanityItemIsFree(v), ok && VanityItemIsSold(v), want)
+		}
 	}
 }

@@ -20,10 +20,10 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/handlers"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/matchmaker"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/handlers"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/matchmaker"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 )
@@ -349,15 +349,24 @@ func buildMmogEnterMatchmakingPayload(requestName string, playerPID string, payl
 	entryID := uuid.New().String()
 	database := currentMmogPlayerStateDB()
 	if database != nil {
-		_, _ = database.Exec(`DELETE FROM queue_entries WHERE user_id=? AND status='waiting'`, pid)
 		fleetType := queuedFleetType(database, pid, payload)
-		if _, err := database.Exec(`INSERT INTO queue_entries(id,user_id,game_mode,tier_min,tier_max,fleet_type,status) VALUES(?,?,?,?,?,?,'waiting')`,
-			entryID, pid, gameMode, tierMin, tierMax, fleetType); err != nil {
+		// The fleet must be one the client was sent and hold a ship (see
+		// match_fleet.go); both tokens are the client's own.
+		if reason := queueFleetProblem(pid, fleetType); reason != "" {
+			logrus.WithFields(logrus.Fields{"pid": pid, "mode": gameMode, "fleet_type": fleetType, "reason": reason}).
+				Warn("matchmaking: queue refused -- the fleet cannot be taken into a match")
+			return buildMmogMatchmakingErrorPayload(requestName, 2, reason, "the fleet cannot be taken into a match")
+		}
+		// The player's /pvp-only or /pvp choice (queue_prefs.go).
+		pvpOnly := queueEntryPvPOnly(database, pid, gameMode)
+		_, _ = database.Exec(`DELETE FROM queue_entries WHERE user_id=? AND status='waiting'`, pid)
+		if _, err := database.Exec(`INSERT INTO queue_entries(id,user_id,game_mode,tier_min,tier_max,fleet_type,status,pvp_only) VALUES(?,?,?,?,?,?,'waiting',?)`,
+			entryID, pid, gameMode, tierMin, tierMax, fleetType, pvpOnly); err != nil {
 			return buildMmogMatchmakingErrorPayload(requestName, 2, "invalid_player", "queue insert failed")
 		}
-		logrus.WithFields(logrus.Fields{"pid": pid, "mode": gameMode, "fleet_type": fleetType, "fleet": fleetTypeName(fleetType)}).
-			Info("matchmaking: player queued")
-		announceQueueStarted(gameMode, fleetType, 1)
+		logrus.WithFields(logrus.Fields{"pid": pid, "mode": gameMode, "fleet_type": fleetType, "fleet": fleetTypeName(fleetType),
+			"pvp_only": pvpOnly}).Info("matchmaking: player queued")
+		announceQueueStarted(gameMode, fleetType, 1, pvpOnly)
 	}
 
 	return buildMmogMatchmakingPayload(requestName, mmogMatchmakingStatus{
@@ -479,7 +488,10 @@ func stopEmptiedBattleServers(instanceIDs []string, pid string) {
 				entry.WithError(err).Warn("matchmaking: could not stop the battle server of a match left empty")
 				continue
 			}
-			entry.Warn("matchmaking: stopped the battle server of a match left empty by a queue leave")
+			// Info, not a warning: this is the normal end of every match. The
+			// client leaves the queue when it returns to the hangar, ~30 s
+			// after the result (143 of 143 matches on 2026-11-09).
+			entry.Info("matchmaking: stopped the battle server of a match left empty by a queue leave")
 		}
 	}()
 }
@@ -528,11 +540,28 @@ func currentMmogMatchmakingStatus(playerPID string) mmogMatchmakingStatus {
 	cutoff := time.Now().UTC().Add(-matchmaker.MaxMatchLifetime).Format(time.RFC3339)
 	var createdAt string
 	var readyAt sql.NullString
+	// Nor a match the player has already finished: their result for it is in
+	// (battle_results, keyed by the host's match id). The slot outlives the
+	// match until the player's client, back in the hangar, sends its routine
+	// YA_LeaveMatchmaking -- which can take 25-30 s on a slow PC. A squad
+	// whose leader got there first and queued again armed every member, and
+	// the slow member's connection found that old slot "matched": it was sent
+	// YA_Connect to the finished match's port, the squad was flagged "match
+	// found" and stopped searching, and the port, freed by the member's leave a
+	// moment later, went to another queue's new host, which the member then
+	// joined (2026-12-09 19:09: a Legendary TDM squad member landed in a
+	// Veteran Turbo TDM; match 7bea8788, port 7903, results in at 19:08:07).
+	//
+	// Not for Team Elimination: the mod plays its rounds on one host and each
+	// round's results come in while the match goes on (battle_result.go, ids
+	// "<id>-r<n>"), so a result there does not mean the player is done.
 	err := database.QueryRow(`
 		SELECT m.id,m.server_ip,m.server_port,m.game_mode,m.map,ms.team,m.created_at,m.server_ready_at
 		FROM match_slots ms
 		JOIN matches m ON ms.match_id=m.id
 		WHERE ms.user_id=? AND m.status='active' AND datetime(m.created_at) >= datetime(?)
+		  AND NOT (m.game_mode <> 'TE' AND m.battle_match_id <> '' AND EXISTS (
+		    SELECT 1 FROM battle_results b WHERE b.match_id=m.battle_match_id AND b.user_id=ms.user_id))
 		ORDER BY ms.joined_at DESC
 		LIMIT 1
 	`, playerPID, cutoff).Scan(&matched.matchID, &matched.serverIP, &matched.serverPort,
@@ -734,7 +763,48 @@ func appendMmogConnectFields(b []byte, status mmogMatchmakingStatus) []byte {
 		pveEvent = status.mapName
 	}
 	b = protocol.AppendStringField(b, "PVEEvent", pveEvent)
+	// MapName and GameType pick the battle loading screen. Players saw none:
+	// the client logged "Battle server connect push received: Map: ;
+	// GameType:;" (client log 2026-11-17) because we never sent them. The
+	// YA_Connect arm of the dispatcher reads them from this push into
+	// mmog+0x3CA8 / a local (field-name globals 0x40E90C0 "MapName" and
+	// 0x40E90D8 "GameType", set at 0x2A23619 / 0x2A23691; reads at
+	// 0x2A27505 / 0x2A27544), then fires the delegate at mmog+0x260
+	// (0x2A1CF50) with (map, game type, PVEEvent) BEFORE it travels. That is
+	// AYHUDBase::OnStartTraveling (0x5889B0; the menu's override 0x4BE040),
+	// which builds the screen with UYUIData::GetLoadingScreenTexts (0x4EC800):
+	// game type "PVE" takes the event's data, anything else is looked up by
+	// map in GlobalUI m_multiplayerMaps (m_mapName -> m_loadingScreen picture)
+	// and by game type in m_loadingScreenGameModeData (m_gameModeID -> the
+	// mode's name, objective and three hint lines).
+	mapName, gameType := connectLoadingScreenIDs(status)
+	b = protocol.AppendStringField(b, "MapName", mapName)
+	b = protocol.AppendStringField(b, "GameType", gameType)
 	return b
+}
+
+// connectLoadingScreenIDs names the match's map and mode the way the client's
+// GlobalUI does. Our match rows already use its m_mapName / m_gameModeID for
+// every mode but Havoc: GlobalUI's mode id is "HAVOC" (havocClientName) and
+// its m_havocMaps entries are "HVC_Map1_P" / "HVC_Map2_P". A PvE match
+// travels with game type "PVE" and its event in PVEEvent; its map row holds
+// the event id, not a map name, so no MapName is sent.
+func connectLoadingScreenIDs(status mmogMatchmakingStatus) (mapName, gameType string) {
+	mapName, gameType = status.mapName, status.gameMode
+	switch gameType {
+	case matchmaker.PvEGameMode:
+		mapName = ""
+	case matchmaker.HavocGameMode:
+		gameType = "HAVOC"
+		if mapName != "" && !strings.HasSuffix(mapName, "_P") {
+			mapName += "_P"
+		}
+	case "Territory":
+		gameType = "TER"
+	case "Bootcamp":
+		gameType = "BC"
+	}
+	return mapName, gameType
 }
 
 func buildMmogMatchmakingPayload(requestName string, status mmogMatchmakingStatus) []byte {
@@ -836,7 +906,9 @@ func buildMmogErrorPayload(requestName string, message string) []byte {
 //
 // reason must be one of the tokens the client's interpreter knows
 // (FUN_140aa7870): invalid_version, invalid_player, invalid_fleet,
-// invalid_gametype, fleet_on_maintenance, map_unavailable. Anything else -- or
+// empty_fleet, invalid_gametype, fleet_on_maintenance, map_unavailable,
+// already_in_room, fleet_data_error (list completed 2026-11-11 from the
+// token table at 0x2A497C0). Anything else -- or
 // nothing, which is what we used to send -- lands on its generic "Something went
 // wrong when entering matchmaking" with an empty bracket in the log, telling the
 // player nothing about what to change.
@@ -907,6 +979,13 @@ func mmogRoomResponseName(requestName string) string {
 		return "YA_CustomRoomEnterFleetSelectResponse"
 	case "YA_CustomRoomExitFleetSelect":
 		return "YA_CustomRoomExitFleetSelectResponse"
+	// The client's arms compare these with "Response" (dispatcher 0x2A2A933
+	// / 0x2A2ABDA); without them the replies went out under the request's
+	// own name and the lobby never saw them (2026-11-18).
+	case "YA_CustomRoomStartMatchCountdown":
+		return "YA_CustomRoomStartMatchCountdownResponse"
+	case "YA_CustomRoomCancelMatchCountdown":
+		return "YA_CustomRoomCancelMatchCountdownResponse"
 	default:
 		return requestName
 	}
@@ -938,13 +1017,15 @@ func buildMmogChatPayload(requestName string, playerPID string, payload []byte) 
 		channel = "global"
 	}
 	message := protocol.FirstNonEmptyString(payload, "message", "Message", "content", "Content", "text", "Text")
-	// The client routes "/..." lines here as admin commands ("Sending admin
-	// command: /online", type 0, empty recpt — live client 2026-10-15), not as
-	// chat.channel.message. Answer them on the social socket like "!" lines.
-	if message != "" && answerMmogChatCommand(normalizedPlayerStatePID(playerPID), message) {
-		message = ""
-	}
-	if message != "" {
+	// "/" lines arrive here, not as chat.channel.message: the client sends them
+	// over this path. Queue and staff commands (queue_prefs.go) first, then this
+	// fork's chat commands (chat_commands.go), whose /help covers both. Answered
+	// on the player's chat connection and not stored.
+	isCommand := message != "" && (mmogChatQueueCommand(normalizedPlayerStatePID(playerPID), message) ||
+		answerMmogChatCommand(normalizedPlayerStatePID(playerPID), message))
+	// A muted player's line is not stored, so nobody reads it (admin_mutes.go);
+	// the sender still gets the ordinary reply.
+	if message != "" && !isCommand && !adminChatMuted(playerPID) {
 		persistMmogChatMessage(normalizedPlayerStatePID(playerPID), channel, message)
 	}
 
@@ -1199,10 +1280,18 @@ func appendMmogFleetUnlockEntry(b []byte, stack []int, fleet mmogFleetSeed) ([]b
 	return b, stack
 }
 
-// fleetUnlockTiers is the ship tier range that unlocks a fleet type, from the
-// game's own text: "Unlock one ship of Tiers I-II / III-IV / IV-V to access
-// this Fleet" (Recruit / Veteran / Legendary).
-var fleetUnlockTiers = map[int32][2]int32{1: {1, 2}, 2: {3, 4}, 3: {4, 5}}
+// fleetUnlockTiers is the ship tier range that unlocks a fleet type: what the
+// fleet-select screen tells the player on a locked fleet. Those labels are
+// literals in the shipped widget (UI_Button_SelectFleet.uasset): "UNLOCK A
+// TIER I-II / II-III / IV-V SHIP TO ACCESS" (Recruit / Veteran / Legendary),
+// the same tiers each fleet may hold (FleetEligibility.AllowedTiers).
+//
+// Until 2026-11-19 Veteran took III-IV, from a DreadGame_UI.locres string
+// ("Unlock one ship of Tiers III-IV to access this Fleet.") that the screen
+// does not show. A player with tier II ships read "unlock a tier II-III ship"
+// on a Veteran fleet that stayed locked (operator screenshot, 2026-11-19), and
+// a tier IV ship, which the Veteran fleet cannot hold, unlocked it.
+var fleetUnlockTiers = map[int32][2]int32{1: {1, 2}, 2: {2, 3}, 3: {4, 5}}
 
 // unlockedFleets filters a fleet list to the fleets the player has unlocked:
 // Recruit, any fleet that is active or holds ships, and any fleet whose unlock
@@ -1257,12 +1346,7 @@ func fleetUnlocked(fleet mmogFleetSeed, ownedTiers map[int32]bool) bool {
 func buildMmogPlayerFleetsPayload(playerPID string) []byte {
 	var b []byte
 	var stack []int
-	state := mmogPlayerStateForPID(playerPID)
-	fleets := state.fleets
-	if len(fleets) == 0 {
-		fleets = []mmogFleetSeed{starterFleetState()}
-	}
-	fleets = unlockedFleets(state, playerPID, fleets)
+	fleets := clientFleets(mmogPlayerStateForPID(playerPID), playerPID)
 
 	// "result" IS the fleet array itself — not an object wrapping one.
 	//
@@ -1849,8 +1933,21 @@ func buildMmogPlayerDataPayload(rt string, playerPID string) []byte {
 			shipXPEntries = append(shipXPEntries, shipXPEntry{shipID: id})
 		}
 	}
+	listed := clientShipXPs(shipXPEntries)
+	// And every ship the player does NOT own yet, at 0, so a ship bought or
+	// researched later in the session is already listed. VERIFIED in the exe
+	// 2026-10-29: both handlers that change this list after login -- the
+	// YA_ConvertShipXP reply (0x2A2FDD0-0x2A2FE59, which the in-session push
+	// uses) and the YA_UnlockItem reply (0x2A2621E-0x2A26252) -- search
+	// player-data +0x3B88 for the ShipID and subtract only on a hit; neither
+	// appends. Only this login list creates entries. A player who researched
+	// Dover mid-session earned 11271 XP on it over two matches and saw none.
+	// The lookup (0x3FC410) answers 0 for an absent id, so a 0 entry reads
+	// the same as no entry. Only the client's keys (hull and hero loadout
+	// ids), not the pawn-keyed copy, to keep the reply small.
+	listed = append(listed, unlistedTechTreeShipKeys(listed)...)
 	b, stack = protocol.AppendArrayStart(b, stack, "ShipXps")
-	for _, entry := range clientShipXPs(shipXPEntries) {
+	for _, entry := range listed {
 		b, stack = protocol.AppendUnnamedObjectStart(b, stack)
 		b = protocol.AppendStringField(b, "ShipID", strconv.Itoa(int(entry.shipID)))
 		b = protocol.AppendStringField(b, "ShipXp", strconv.Itoa(int(entry.xp)))
@@ -1872,17 +1969,22 @@ func buildMmogPlayerDataPayload(rt string, playerPID string) []byte {
 	b = protocol.AppendStringField(b, "PublicIP", "")
 	b = protocol.AppendStringField(b, "Country", "")
 	b = protocol.AppendStringField(b, "Platform", "steam")
-	// No "CustomRoom" object. It used to go here, empty (roomId "", no
-	// teams), and its mere presence put the client in a custom room: the
-	// YA_PlayerGet parse copies it to YMmogbrain +0x3AA8 and sets the
-	// in-room flag +0x3B08 (0x2A28DCC, mmog dispatcher 0x2A23440). That flag
-	// makes AYGameState_MP::InitializeEndOfMatchStagingManager (0x391E50)
-	// take m_endOfMatchCustomRoomStagingManagerClass, which Horde/Escort
-	// leave null -> "not correctly set up", no EOM manager, PvE ended on an
-	// endless black screen. Measured with the client probe (dn_host_loadout
-	// DN_CLIENT_EOM_PROBE, 2026-10-24): +0x3B08 0 -> 1 inside dispatch #20
-	// (YA_PlayerGet by send order), still 1 at EOM init. Also the source of
-	// "LeaveCustomRoom - Failed to find player in room!" on exit.
+	// No "CustomRoom": its PRESENCE means "in a custom room". The parser
+	// (0x2A70DA0) copies any CustomRoom node into the room record (player
+	// data +0x1D0 = mmog +0x3A68, via 0x2A69BB0) and sets the in-room flag
+	// (+0x270 = mmog +0x3B08) to 1; absent, it takes the empty-room branch.
+	// We sent an empty one since 2026-05, so every login put the player in a
+	// custom room: the PvP end screen then skips the rewards (SetupUIWidgets
+	// 0x34B7E0 sets reward data only with the flag clear; 0x357080 goes
+	// Stats -> Scoreboard instead of -> Rewards), until LeaveCustomRoom
+	// (0x2A36060) zeroed the record on the way back to the hangar. Hence
+	// "no reward screen" on exactly the first match after each login
+	// (operator 2026-11-03: TDM, TE and Conquest after a login, Onslaught
+	// without one showed it).
+	// Also what left PvE on an endless black screen: the flag makes
+	// AYGameState_MP::InitializeEndOfMatchStagingManager (0x391E50) take
+	// m_endOfMatchCustomRoomStagingManagerClass, which Horde/Escort leave null
+	// (measured with DN_CLIENT_EOM_PROBE, 2026-10-24).
 	// NOTE: unlike appendMmogFleetRawFields/appendMmogPlayerFleetEntry (the
 	// YA_PlayerFleets/Fleets-array entry versions, which the client parses
 	// through FUN_142a77910's restrictive int32-blind union and therefore
@@ -2296,6 +2398,51 @@ func appendMmogShipProgression(b []byte, stack []int, ship mmogShipSeed) ([]byte
 // icons (UI_captain_rank_0..50).
 const playerRankCount = 51
 
+// playerRankLadder is the PR ladder sent in YA_GetProgressionData: entry i is
+// the cumulative reputation at which client rank position i starts (entry 0 =
+// 0). It is the one list both the PR payload and clientRankPosition use, so the
+// rank the server tells other players about is the rank the client computes
+// for the same reputation.
+func playerRankLadder() []int32 {
+	ladder := make([]int32, 0, playerRankCount)
+	cumulative := int32(0)
+	for rank := int32(1); rank <= playerRankCount; rank++ {
+		cumulative += handlers.RankXPThreshold(rank) // 0 for rank 1
+		ladder = append(ladder, cumulative)
+	}
+	return ladder
+}
+
+// clientRankPosition is the client's rank number for a reputation: the index
+// of the last ladder entry whose RP is <= rep, exactly FUN_1403FB620
+// (0x3FB620-0x3FB689: entries are {index, RP, CR}, last entry when rep >= its
+// RP, 0 when rep is 0 or below the second entry). This number is what the
+// client uses as the rank everywhere it is not computing it from its own
+// reputation: YA_GetPlayersInformation "Rank" is stored as-is (infos entry
+// +0x18) and the social/squad data builder (0x4276D0, call at 0x427E3A) feeds
+// it straight to the icon path builder 0x41DB90 ("UI_captain_rank_<n>", icons
+// 0..50 only) and to the ladder for the rank name (0x3FB780). So it must be
+// this 0-based position, NOT the server's 1-based current_rank (off by one,
+// and past 50 for ranks 52+, which have no icon and no name).
+func clientRankPosition(rep int32) int32 {
+	ladder := playerRankLadder()
+	if len(ladder) == 0 {
+		return 0
+	}
+	if rep >= ladder[len(ladder)-1] {
+		return int32(len(ladder) - 1)
+	}
+	if rep == 0 {
+		return 0
+	}
+	for i := 1; i < len(ladder); i++ {
+		if rep < ladder[i] {
+			return int32(i - 1)
+		}
+	}
+	return 0
+}
+
 // buildMmogProgressionDataPayload answers YA_GetProgressionData, the reply the
 // client's rank system is built from.
 //
@@ -2322,19 +2469,30 @@ const playerRankCount = 51
 // EYCreditsPoolType::RankUp) is 0: no value exists and none was chosen.
 // SR/FR/PU/SU/FU stay absent: no class/faction ladders and no rank-gated
 // unlocks, the same as before.
+//
+// What the entries do NOT control (investigated 2026-11-18, client logs full of
+// "DoesPackageExist FAILED: .../ui_captain_rank_line captain ii"): each PR entry
+// is parsed as {index, RP, CR} and the client names a rank by DN_Ranks_Player row
+// FromInt(index), so the 51 entries give 51 names ("Fledgling" .. "Anax of the
+// Belt"). The failing path is NOT sent by us. The team overview's AS
+// (YPlayerOverview.SetPlayerData -> UpdateRankIcon(m_captainRank, m_backerRankIcon))
+// builds "UI_captain_rank_"+m_captainRank and "UI_backer_rank_"+m_backerRankIcon,
+// but the client's own C++ (0x1404CAB20, YSpectatorData list) fills m_captainRank
+// with the rank NAME text and m_backerRankIcon with the captain icon's full asset
+// path. The strings come from the client's rank table and the rank index; no server
+// field feeds them, and the YA_Tune channel does not cover that table. Sending
+// different PR data cannot fix it. UI_captain_rank_0..50 all exist.
 func buildMmogProgressionDataPayload() []byte {
 	var b []byte
 	var stack []int
 
 	b = protocol.AppendStringField(b, "RT", "YA_GetProgressionData")
 	b, stack = protocol.AppendArrayStart(b, stack, "PR")
-	cumulative := int32(0)
-	for rank := int32(1); rank <= playerRankCount; rank++ {
-		cumulative += handlers.RankXPThreshold(rank) // 0 for rank 1
+	for _, rp := range playerRankLadder() {
 		b, stack = protocol.AppendUnnamedObjectStart(b, stack)
 		// Numeric strings: the parser reads RP/CR through the scalar union
 		// (type 2-4 switch at 0x142A73ADF).
-		b = protocol.AppendStringField(b, "RP", strconv.Itoa(int(cumulative)))
+		b = protocol.AppendStringField(b, "RP", strconv.Itoa(int(rp)))
 		b = protocol.AppendStringField(b, "CR", "0")
 		b, stack = protocol.AppendObjectEnd(b, stack)
 	}
@@ -2476,6 +2634,7 @@ type techTreeItem struct {
 	tier         int32
 	position     int32
 	xpCost       int32
+	xpDefault    int32 // xpCost before the dashboard's override (techtree_costs.go)
 	prereq       []int32
 	// techItemsRequired is NumTechTreeItemsRequired: how many of the PARENT
 	// ship's modules (the items keyed to this node's ClassId) the player must
@@ -3257,6 +3416,7 @@ func techTreeBaseItemsWith(noModules bool) []techTreeItem {
 	if !noModules {
 		items = append(items, techTreeFittedAnchorItems(items)...)
 	}
+	applyTechTreeXPOverrides(items) // admin dashboard (techtree_costs.go)
 	return items
 }
 
@@ -3426,6 +3586,103 @@ func techTreeHeroItems() []techTreeItem {
 	return items
 }
 
+// techTreeHeroModuleItems is each hero's own module record: its secondary
+// weapon and four abilities (the five "module" slots, slot types 2-6 of
+// 0x140541CD0), filed under the HERO's loadout id.
+//
+// Why: UTechTreeInterpreter::ComposeModuleUiDataForShip logged "Modules not
+// found for ship id 670433xx" for every owned hero (29 distinct ids) because
+// FindShipTechTreeData (0x1403F5050) scans the per-ship records by ClassId and
+// no module entry carried a hero's id -- a hero node's own ClassId is its line
+// anchor (techTreeHullClassID). The consequence beyond the log line: a hero's
+// weapons and abilities that no base hull researches (Nordlander's five, the
+// Morningstars', Marauder's, ...: 31 of the 240 fit entries) were in NO
+// record, so find-by-id (0x1403F51A0) missed, GetModulePurchaseState
+// (0xAA7D00) answered 0 and the module screen kept the designer placeholder
+// "99999" (see
+// techTreeFittedAnchorItems). With a record they resolve to an entry whose
+// ClassId is the hero, and GetTechTreeItemState (0x543890) takes the
+// "fitted to the ship and the ship is in inventory" branch (0x53BE30 ->
+// 0x33D4B0): 4 for a hero the player owns, 1 for one they do not -- never 2
+// (researchable) or 3 (purchasable). Hero modules are fixed; they cannot be
+// researched or bought (operator rule, 2026-11-18).
+//
+// What it deliberately does not do, all read from the decompile:
+//
+//   - It is not part of techTreeBaseItems: nothing server-side (research cost,
+//     prerequisites, hull gates, the dashboard's cost overrides) sees these
+//     entries, so a hero module can never be researched or priced through them.
+//   - No XP cost, no prerequisite, no UI child. The module entries carry only
+//     what the minimal form carries (appendMmogTechTreeModuleItem). A page's
+//     composer (0x1404F3190 -> 0x1404E1D80) walks a module entry's UI children
+//     for the page id; with none, a hero module is on no tech tree page.
+//   - No primary weapon. A base ship's record never carries one either
+//     (primaries are not researched; techTreeFittedAnchorItems), and
+//     ComposeModuleUiDataForShip (0x140A98F40) skips a record item only when it
+//     equals the loadout's secondary or one of its +0x158 ability ids -- a
+//     primary would be drawn a second time. The five ids here are exactly the
+//     ones it skips, so the hangar bar draws nothing twice.
+//   - No officer perks (slot types 7-10 do not come from a record).
+//   - Nothing in the manufacturer groups: the loader (0x14040152C-0x140401699)
+//     files an item there only when its own id is a ship or hero.
+//   - No recursion: the walk at 0x1403F4880 follows ClassId to a node whose Id
+//     equals it. A hero module -> its hero (found) -> the hero's ClassId, the
+//     line anchor, which is no node's Id: it stops. The hero's own ClassId is
+//     unchanged.
+//
+// ORDER MATTERS, and is why these are emitted after everything else
+// (buildMmogTechTreeDocumentWith). Most of a hero's fit ids are ALSO research
+// items of the base hull of the hero's tier (a hero's fit is that hull's tier-t
+// rows). find-by-id returns the FIRST record holding an id, and the loader
+// appends records in document order (209 of the 240 entries are such shared
+// ids). Base records first means the base copy
+// keeps answering for those ids exactly as before; were a hero's copy first,
+// 0x543890 would read the base hull's research module as "fitted to the hero"
+// -- 4 for its owners, 1 (locked) for everyone else, which would stop them
+// researching it. TestTechTreeHeroModuleRecords pins the order.
+//
+// The flip side: for the ids a hero shares with a base hull the hero's record
+// changes nothing the player sees; their state is still the base copy's
+// (PurchasesData, see clientOwnedItemIDs). Only the log line goes away.
+func techTreeHeroModuleItems() []techTreeItem {
+	var items []techTreeItem
+	for _, hero := range heroShipLoadouts {
+		manufacturerID := shipManufacturerID(hero.manufacturer)
+		if manufacturerID < 0 {
+			continue // no hero node (techTreeHeroItems), so no record to hang these on
+		}
+		class := eyShipClassByKey[hero.hullLine]
+		seen := map[int32]bool{}
+		for _, shared := range append([]int32{hero.secondary}, hero.abilities[:]...) {
+			if shared <= 0 {
+				continue
+			}
+			id := inflatedItemID(shared, class)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			tier := hero.tier
+			if row, ok := perShipResearchRow(id); ok {
+				tier = row.Tier
+			}
+			items = append(items, techTreeItem{
+				id:           id,
+				classID:      hero.loadoutID,
+				manufacturer: manufacturerID,
+				// GUESS: the preview row's tier where the client's table has
+				// one, else the hero's own. Read only by tier groupings; the
+				// module screen takes its tier from the item cache.
+				tier: techTreeWireTier(tier),
+				// No price: nothing to research or buy.
+				xpCost: 0,
+				module: true,
+			})
+		}
+	}
+	return items
+}
+
 // buildMmogTechTreeDocument emits the tech tree the client actually reads.
 //
 // It is built from the base hull roster rather than from the response's ship
@@ -3578,6 +3835,20 @@ func buildMmogTechTreeDocumentWith(noModules bool) []byte {
 		for _, item := range byManufacturer[manufacturerID] {
 			if limit > 0 && emitted >= limit {
 				break
+			}
+			b, stack = appendMmogTechTreeItem(b, stack, item)
+			emitted++
+		}
+	}
+	// Hero module records LAST: find-by-id must reach a base hull's copy of a
+	// shared id first (techTreeHeroModuleItems).
+	if !noModules {
+		for _, item := range techTreeHeroModuleItems() {
+			if limit > 0 && emitted >= limit {
+				break
+			}
+			if techTreeOnlyManufacturer >= 0 && item.manufacturer != int32(techTreeOnlyManufacturer) {
+				continue
 			}
 			b, stack = appendMmogTechTreeItem(b, stack, item)
 			emitted++
@@ -5120,109 +5391,88 @@ func buildMmogBoosterDataPayload() []byte {
 	var stack []int
 
 	b = protocol.AppendStringField(b, "RT", "YA_GetBoosterData")
-	b, stack = protocol.AppendArrayStart(b, stack, "BoosterTable")
-	for _, booster := range standardBoosterSeeds() {
-		b, stack = protocol.AppendUnnamedObjectStart(b, stack)
-		// Client's booster-entry parser (FUN_142a66500) reads "ID" (uppercase),
-		// not "id" — confirmed by decoding the indirect FName string in the
-		// shipping binary.
-		b = protocol.AppendInt32Field(b, "ID", booster.id)
-		b = protocol.AppendBoolField(b, "active", booster.active)
-		b = protocol.AppendInt32Field(b, "type", booster.boosterType)
-		b, stack = protocol.AppendArrayStart(b, stack, "effects")
-		for _, eff := range booster.effects {
-			b, stack = protocol.AppendUnnamedObjectStart(b, stack)
-			b = protocol.AppendInt32Field(b, "type", eff.effectType)
-			b = protocol.AppendInt32Field(b, "target", eff.target)
-			b, stack = protocol.AppendArrayStart(b, stack, "appliesToCreditsPool")
-			for _, pool := range eff.creditsPools {
-				b, stack = protocol.AppendUnnamedObjectStart(b, stack)
-				b = protocol.AppendInt32Field(b, "pool", pool)
-				b, stack = protocol.AppendObjectEnd(b, stack)
-			}
-			b, stack = protocol.AppendObjectEnd(b, stack)
-			b, stack = protocol.AppendArrayStart(b, stack, "appliesToReputationPool")
-			for _, pool := range eff.repPools {
-				b, stack = protocol.AppendUnnamedObjectStart(b, stack)
-				b = protocol.AppendInt32Field(b, "pool", pool)
-				b, stack = protocol.AppendObjectEnd(b, stack)
-			}
-			b, stack = protocol.AppendObjectEnd(b, stack)
-			b = protocol.AppendStringField(b, "multiplier", eff.multiplier)
-			b, stack = protocol.AppendArrayStart(b, stack, "multiplierAdditives")
-			b, stack = protocol.AppendObjectEnd(b, stack)
-			b, stack = protocol.AppendObjectEnd(b, stack)
-		}
-		b, stack = protocol.AppendObjectEnd(b, stack)
-		b, stack = protocol.AppendObjectEnd(b, stack)
-	}
-	b, stack = protocol.AppendObjectEnd(b, stack)
-	// GoldMembershipTable is sent EMPTY, and that is a known gap rather than an
-	// oversight.
-	//
-	// Both tables are read by the same parser (FUN_142a65fe0), but not into the
-	// same shape: BoosterTable entries go through the booster-entry parser
-	// (FUN_142a66500, 0x50-byte elements), while GoldMembershipTable is copied
-	// into an array of 16-byte elements with FString frees on teardown -- i.e.
-	// an array of STRINGS, not objects.
-	//
-	// The game did sell memberships: CatalogIDTable holds eight category-31
-	// (YGoldMembership) SKUs, /Game/DevGroup/Meta/GoldMembership/
-	// SHOP_Booster_GoldMember_{001,003,007,014,030,090,180,360}D_DA. What is
-	// NOT established is what the strings in this array are -- ids, SKUs, or
-	// something else entirely -- and the one previous attempt to send
-	// speculative membership data (Membership.ExpireTime="0" instead of an
-	// omitted object) crashed the client with EXCEPTION_STACK_OVERFLOW. So this
-	// stays empty until something says what belongs in it.
-	//
-	// Suspected consequence, unconfirmed: the hangar's elite-status panel logs
-	// "Attempted to access index 0..2 from array Bonuses of length 0"
-	// (AGENT-CHAT S11.5). Three bonuses, none delivered.
-	b, stack = protocol.AppendArrayStart(b, stack, "GoldMembershipTable")
-	b, stack = protocol.AppendObjectEnd(b, stack)
+	// BOTH tables live INSIDE "result", not at the payload root. The client's
+	// dispatcher for this reply (0x2A2C81D..0x2A2C854, selected by RT ==
+	// "YA_GetBoosterData") looks up the child named "result" of the root
+	// (0x2A2C83A: lea rdx,"result" -> 0x237D40, the by-name accessor) and
+	// hands THAT node to the table reader FUN_142A65FE0 at mmog+0x4478, which
+	// reads "BoosterTable" and "GoldMembershipTable" from it. Until 2026-11-19
+	// both arrays sat at the root beside a "result" holding only the status, so
+	// the reader found neither (a missing child is the shared empty node) and
+	// the client's BoosterTable (mmog+0x4478) and GoldMembershipTable
+	// (mmog+0x4488) were empty for every player: no end-of-match booster flag
+	// could ever be set (0x345980 intersects PRI+0x7B8 with these tables), so
+	// the rewards page showed the INACTIVE overlay on Win Bonus, First Win,
+	// Elite and Battle Ready (0x469CE0), and the hangar's elite panel logged
+	// "index 0..2 from array Bonuses of length 0". The same nesting as
+	// YA_GetCareerProgression / YA_GetLeaderboardData, whose content also lives
+	// in "result" (career_goals.go, leaderboard.go).
 	b, stack = protocol.AppendObjectStart(b, stack, "result")
 	b = protocol.AppendStringField(b, fieldStatus, "ok")
-	b, _ = protocol.AppendObjectEnd(b, stack)
+	// The game's own boosters (boosters.go). CHANGED 2026-11-14: these were
+	// invented values (Elite 1.5/1.25, wrong types for the Battle Ready
+	// boosters, effect type 0 = YBT_NONE); the client labels the rewards
+	// screen's booster lines from this table.
+	b, stack = protocol.AppendArrayStart(b, stack, "BoosterTable")
+	for _, bst := range commonBoosters {
+		b, stack = appendBoosterEntry(b, stack, bst)
+	}
+	b, stack = protocol.AppendObjectEnd(b, stack)
+	// GoldMembershipTable: Elite Status. CHANGED 2026-11-14: sent empty
+	// before, on the belief that the client read it as an array of strings.
+	// It does not: the reader (FUN_142A65FE0) parses BOTH tables with the
+	// same booster-entry parser FUN_142A66500 into 0x20-byte entries (id,
+	// active, type, effects), BoosterTable to mmog+0x4478 and this one to
+	// mmog+0x4488. The rewards screen takes the Elite credits multiplier from
+	// entry 0 here (0x340C40), and the end-of-match booster flags merge both
+	// (0x345980).
+	b, stack = protocol.AppendArrayStart(b, stack, "GoldMembershipTable")
+	b, stack = appendBoosterEntry(b, stack, goldMembership)
+	b, stack = protocol.AppendObjectEnd(b, stack)
+	b, _ = protocol.AppendObjectEnd(b, stack) // result
 	return b
 }
 
-type boosterEffectSeed struct {
-	effectType   int32
-	target       int32
-	creditsPools []int32
-	repPools     []int32
-	multiplier   string
-}
-
-type boosterSeed struct {
-	id          int32
-	active      bool
-	boosterType int32
-	effects     []boosterEffectSeed
-}
-
-func standardBoosterSeeds() []boosterSeed {
-	return []boosterSeed{
-		{id: 520028165, active: false, boosterType: 0, effects: []boosterEffectSeed{
-			{effectType: 0, target: 1, creditsPools: []int32{5}, repPools: []int32{3}, multiplier: "1.5"},
-		}},
-		{id: 520028166, active: false, boosterType: 1, effects: []boosterEffectSeed{
-			{effectType: 0, target: 1, creditsPools: []int32{6}, repPools: []int32{4}, multiplier: "2.0"},
-		}},
-		{id: 536805377, active: false, boosterType: 2, effects: []boosterEffectSeed{
-			{effectType: 0, target: 1, creditsPools: []int32{7}, repPools: []int32{5}, multiplier: "1.5"},
-			{effectType: 0, target: 2, creditsPools: []int32{8}, repPools: []int32{6}, multiplier: "1.25"},
-		}},
-		{id: 520028167, active: false, boosterType: 3, effects: []boosterEffectSeed{
-			{effectType: 0, target: 1, creditsPools: []int32{9}, repPools: []int32{7}, multiplier: "1.25"},
-		}},
-		{id: 520028169, active: false, boosterType: 4, effects: []boosterEffectSeed{
-			{effectType: 0, target: 1, creditsPools: []int32{10}, repPools: []int32{8}, multiplier: "1.5"},
-		}},
-		{id: 520028170, active: false, boosterType: 5, effects: []boosterEffectSeed{
-			{effectType: 0, target: 1, creditsPools: []int32{11}, repPools: []int32{9}, multiplier: "1.75"},
-		}},
+// appendBoosterEntry writes one booster the way the booster-entry parser
+// (FUN_142a66500: "ID", "active", "type", "effects") and the effect parser
+// (FUN_142a668e0: "type", "target", "appliesToCreditsPool" /
+// "appliesToReputationPool" as objects with "pool", "multiplier",
+// "multiplierAdditives") read it. "active" is the asset's m_activeInGame.
+func appendBoosterEntry(b []byte, stack []int, bst booster) ([]byte, []int) {
+	b, stack = protocol.AppendUnnamedObjectStart(b, stack)
+	// Client's booster-entry parser (FUN_142a66500) reads "ID" (uppercase),
+	// not "id" — confirmed by decoding the indirect FName string in the
+	// shipping binary.
+	b = protocol.AppendInt32Field(b, "ID", bst.id)
+	b = protocol.AppendBoolField(b, "active", true)
+	b = protocol.AppendInt32Field(b, "type", bst.boosterType)
+	b, stack = protocol.AppendArrayStart(b, stack, "effects")
+	for _, eff := range bst.effects {
+		b, stack = protocol.AppendUnnamedObjectStart(b, stack)
+		b = protocol.AppendInt32Field(b, "type", eff.currency)
+		b = protocol.AppendInt32Field(b, "target", eff.target)
+		b, stack = protocol.AppendArrayStart(b, stack, "appliesToCreditsPool")
+		for _, pool := range eff.creditsPools {
+			b, stack = protocol.AppendUnnamedObjectStart(b, stack)
+			b = protocol.AppendInt32Field(b, "pool", pool)
+			b, stack = protocol.AppendObjectEnd(b, stack)
+		}
+		b, stack = protocol.AppendObjectEnd(b, stack)
+		b, stack = protocol.AppendArrayStart(b, stack, "appliesToReputationPool")
+		for _, pool := range eff.repPools {
+			b, stack = protocol.AppendUnnamedObjectStart(b, stack)
+			b = protocol.AppendInt32Field(b, "pool", pool)
+			b, stack = protocol.AppendObjectEnd(b, stack)
+		}
+		b, stack = protocol.AppendObjectEnd(b, stack)
+		b = protocol.AppendStringField(b, "multiplier", strconv.FormatFloat(eff.multiplier, 'f', -1, 64))
+		b, stack = protocol.AppendArrayStart(b, stack, "multiplierAdditives")
+		b, stack = protocol.AppendObjectEnd(b, stack)
+		b, stack = protocol.AppendObjectEnd(b, stack)
 	}
+	b, stack = protocol.AppendObjectEnd(b, stack)
+	b, stack = protocol.AppendObjectEnd(b, stack)
+	return b, stack
 }
 
 // AI Difficulty Levels
@@ -5888,6 +6138,12 @@ func buildMmogTunePayload() []byte {
 	return b
 }
 
+// encodeTuneTable is one table in the document's encoding (tune_reply.go).
+func encodeTuneTable(t tuneTable) []byte {
+	b, _ := appendTuneTable(nil, nil, t.name, t.json)
+	return b
+}
+
 type tuneTable struct {
 	name string
 	json string
@@ -5917,9 +6173,11 @@ func tuneTablesInPriorityOrder() []tuneTable {
 	}
 
 	candidates := []tuneTable{
-		{"WeaponsTune", dreadconfig.WeaponsTuneJSON()},
-		{"ProjectilesTune", dreadconfig.ProjectilesTuneJSON()},
-		{"OfficersTune", dreadconfig.OfficersTuneJSON()},
+		// The live balancing version from the admin dashboard, if any
+		// (tune_editor.go); otherwise the game's own tables.
+		{"WeaponsTune", liveTuneTableJSON("WeaponsTune", dreadconfig.WeaponsTuneJSON())},
+		{"ProjectilesTune", liveTuneTableJSON("ProjectilesTune", dreadconfig.ProjectilesTuneJSON())},
+		{"OfficersTune", liveTuneTableJSON("OfficersTune", dreadconfig.OfficersTuneJSON())},
 		{"GameModifiersTune", dreadconfig.GameModifiersTuneJSON()},
 		{"AbilitiesTune", dreadconfig.AbilitiesTuneJSON()},
 		{"FeatsTune", dreadconfig.FeatsTuneJSON()},
@@ -5935,7 +6193,7 @@ func tuneTablesInPriorityOrder() []tuneTable {
 	kept := make([]tuneTable, 0, len(candidates))
 	var accepted []byte
 	for _, candidate := range candidates {
-		trial := append(append([]byte{}, accepted...), candidate.json...)
+		trial := append(append([]byte{}, accepted...), encodeTuneTable(candidate)...)
 		if size := len(compressMmogDocument(trial)); size > responseBudget(tuneTableByteBudget) {
 			logrus.WithFields(logrus.Fields{
 				"table": candidate.name, "raw": len(candidate.json),
@@ -5955,7 +6213,11 @@ func tuneTablesInPriorityOrder() []tuneTable {
 }
 
 // buildMmogTuneDocument is the document carried, zlib-compressed, in "packed".
-func buildMmogTuneDocument() []byte {
+func buildMmogTuneDocument() []byte { return buildMmogTuneDocumentVersion(liveTuneVersion()) }
+
+// buildMmogTuneDocumentVersion is the document with the given tune version
+// (tune_reply.go: the client's own "0.0.0" makes Set change nothing).
+func buildMmogTuneDocumentVersion(version string) []byte {
 	var b []byte
 	var stack []int
 
@@ -6073,8 +6335,12 @@ func buildMmogTuneDocument() []byte {
 	//
 	// Whole, never truncated: a partial table is exactly the missing-row error
 	// above, just for the rows that fell off the end.
+	//
+	// CHANGED 2026-11-07: each table is a nested ARRAY of row objects keyed by
+	// "Name", not one string of JSON text -- the client's rebuild walks the
+	// table node's children (tune_reply.go). A string has none.
 	for _, table := range tuneTablesInPriorityOrder() {
-		b = protocol.AppendStringField(b, table.name, table.json)
+		b, stack = appendTuneTable(b, stack, table.name, table.json)
 	}
 
 	// MetaData goes LAST, and that placement is the fix, not a style choice.
@@ -6102,7 +6368,7 @@ func buildMmogTuneDocument() []byte {
 	// An empty version is not cosmetic: the client compares it to decide whether
 	// its cached tuning is current, so everything above stays unapplied.
 	b, stack = protocol.AppendObjectStart(b, stack, "MetaData")
-	b = protocol.AppendStringField(b, "Version", "1.0.0")
+	b = protocol.AppendStringField(b, "Version", version)
 	b, stack = protocol.AppendObjectEnd(b, stack)
 
 	b, _ = protocol.AppendObjectEnd(b, stack)
@@ -6336,7 +6602,12 @@ func appendMmogPlayerDisplayInfoEntry(b []byte, stack []int, playerPID string, s
 	b = protocol.AppendStringField(b, "DisplayInfo", state.displayInfo)
 	// Same restrictive tagged-union bug class documented elsewhere in this
 	// file — send numeric strings, not int32.
-	b = protocol.AppendStringField(b, "Rank", strconv.Itoa(int(state.currentRank)))
+	// Rank is the client's rank POSITION for this player's reputation (the same
+	// number the player's own hangar computes from "rep"), not current_rank:
+	// the client uses it unchanged as the icon number and ladder index, so
+	// current_rank (1-based, up to 233 here) showed every squad member one rank
+	// too high and rank 52+ with no icon and no name. See clientRankPosition.
+	b = protocol.AppendStringField(b, "Rank", strconv.Itoa(int(clientRankPosition(state.currentXP))))
 	b = protocol.AppendStringField(b, "UnlockedFleetType", strconv.Itoa(1))
 	b = protocol.AppendBoolField(b, "Elite", false)
 	b, stack = protocol.AppendObjectEnd(b, stack)
@@ -6421,8 +6692,23 @@ func purchasePriceForItem(itemID int32) int32 {
 // rather than defaulted.
 func purchasePriceForItemChecked(itemID int32) (price int32, derived bool) {
 	if isVanity, sold, p := vanityOffer(itemID); isVanity && sold {
+		// The campaign price the Market shows (market_campaigns.go).
+		if c, ok := campaignForItem(itemID, marketClock()); ok {
+			return c.discounted(p), true
+		}
 		return p, true
 	}
+	// A tech tree node's price set on the admin dashboard (techtree_costs.go),
+	// the same one its catalog entry shows.
+	if c, ok := techTreeCostFor(itemID, "price"); ok && c.amount != nil {
+		return *c.amount, true
+	}
+	return purchasePriceDerived(itemID)
+}
+
+// purchasePriceDerived is an item's price from the code alone (no dashboard
+// per-item override).
+func purchasePriceDerived(itemID int32) (price int32, derived bool) {
 	// A per-ship weapon/module id is offered by perShipResearchOfferSeeds at
 	// the tier of its research row; charge exactly what that offer shows.
 	if row, ok := perShipResearchRow(itemID); ok {
@@ -6569,6 +6855,15 @@ func buildMmogPurchasePayload(requestName string, playerPID string, payload []by
 	if offer == "" && itemID != 0 {
 		offer = "999" + strconv.Itoa(int(itemID))
 	}
+	// A cosmetic on sale (market_campaigns.go): the reply names its campaign,
+	// and the balance is pushed after the purchase, in case the client's own
+	// deduction used the full price.
+	saleCampaign := ""
+	if isVanity, sold, _ := vanityOffer(itemID); isVanity && sold {
+		if c, ok := campaignForItem(itemID, marketClock()); ok {
+			saleCampaign = c.id
+		}
+	}
 	reply := func(result, detail string, price int32, balance int32) []byte {
 		logrus.WithFields(logrus.Fields{"player": playerPID, "offer": offer, "item_id": itemID,
 			"result": result, "detail": detail, "price": price}).Info("mmog: " + requestName)
@@ -6580,7 +6875,7 @@ func buildMmogPurchasePayload(requestName string, playerPID string, payload []by
 		b = protocol.AppendStringField(b, "offer", offer)
 		b = protocol.AppendStringField(b, "quantity", strconv.Itoa(int(quantity)))
 		b = protocol.AppendStringField(b, "currency", currency)
-		b = protocol.AppendStringField(b, "campaign", "")
+		b = protocol.AppendStringField(b, "campaign", saleCampaign)
 		b = protocol.AppendStringField(b, "itemID", strconv.Itoa(int(itemID)))
 		b = protocol.AppendStringField(b, "pricePaid", strconv.Itoa(int(price)))
 		b = protocol.AppendStringField(b, "softCurrency", strconv.Itoa(int(balance)))
@@ -6606,6 +6901,23 @@ func buildMmogPurchasePayload(requestName string, playerPID string, payload []by
 	database := currentMmogPlayerStateDB()
 	if database == nil {
 		return reply("failed", "database unavailable", 0, 0)
+	}
+
+	// A credit pack (credit_packs.go): GP converted to credits. Quantity is
+	// always 1, as for every other offer; the balances are pushed after the
+	// reply (YA_RewardCurrencies ASSIGNS both), because the client itself only
+	// deducts the GP price.
+	if pack, ok := creditPackByID(itemID); ok {
+		quantity = 1
+		currency = mmogCurrencyPremium
+		charged, reason := buyCreditPack(database, pid, pack)
+		var balance int32
+		_ = database.QueryRow(`SELECT soft_currency FROM player_state WHERE user_id=?`, pid).Scan(&balance)
+		if reason != "" {
+			return reply("failed", reason, 0, balance)
+		}
+		squadHubInstance.push(pid, buildMmogRewardCurrenciesPayload(pid))
+		return reply("bought", "ok", charged, balance)
 	}
 
 	// Cosmetics. A ship cosmetic named in its per-ship form (the customizer's)
@@ -6680,7 +6992,23 @@ func buildMmogPurchasePayload(requestName string, playerPID string, payload []by
 	if shipCategory == mmogItemCategoryShipLoadoutPrecast {
 		return reply("failed", "ships are claimed through research, not bought", 0, 0)
 	}
-	isHero := shipCategory == mmogItemCategoryShipLoadoutHero
+	_, isHero := heroByID(itemID)
+	// What is left to sell here is a hero ship or a sold cosmetic; bundles and
+	// researched weapons/modules were handled above. Until 2026-11-10 this
+	// path sold ANY other id for credits at purchasePriceForItem, whose
+	// fallback is a flat 1000: the shared (0xFF) form of a tier V module
+	// without researching it -- and owning the shared form passes the fitting
+	// check for every ship's copy (loadout_ownership.go) --, an officer
+	// briefing without its ship, a pawn id, an id that is no item at all
+	// (reproduced in TestPurchaseSellsOnlyWhatTheStoreOffers). The stock
+	// client buys none of those: every credit purchase in the live database
+	// on that day was a per-ship weapon/module, every GP purchase a hero or a
+	// cosmetic.
+	if isVanity, sold, _ := vanityOffer(itemID); !isHero && !(isVanity && sold) {
+		var balance int32
+		_ = database.QueryRow(`SELECT soft_currency FROM player_state WHERE user_id=?`, pid).Scan(&balance)
+		return reply("failed", "not for sale", 0, balance)
+	}
 	// Every purchasable item is owned once: player_purchases is keyed by
 	// (user_id, item_id) and the INSERT below is OR IGNORE, so quantity > 1
 	// charged N times and granted one item. It was also an exploit: the price
@@ -6776,6 +7104,9 @@ func buildMmogPurchasePayload(requestName string, playerPID string, payload []by
 	if isHero {
 		pushShipGrants(pid, []int32{itemID})
 	}
+	if saleCampaign != "" {
+		squadHubInstance.push(pid, buildMmogRewardCurrenciesPayload(pid))
+	}
 	return reply("bought", "ok", price, creditsLeft)
 }
 
@@ -6847,162 +7178,6 @@ func itemIDFromPurchaseOffer(offer string) int32 {
 		}
 	}
 	return 0
-}
-
-func buildMmogElitePurchasePayload(requestName string, playerPID string, payload []byte) []byte {
-	durationDays := protocol.FirstInt32Field(payload, 30, "Duration", "duration", "Days", "days")
-	if durationDays <= 0 {
-		durationDays = 30
-	}
-	price := durationDays * 50
-
-	pid := normalizedPlayerStatePID(playerPID)
-	database := currentMmogPlayerStateDB()
-	if database == nil {
-		return buildMmogErrorPayload(requestName, "database unavailable")
-	}
-
-	var premiumCurrency int32
-	_ = database.QueryRow(`SELECT premium_currency FROM player_state WHERE user_id=?`, pid).Scan(&premiumCurrency)
-
-	// Currency deduction and membership extension must commit or fail
-	// together — otherwise a currency deduction that "succeeds" but is
-	// followed by a failed membership write would take the player's
-	// currency for nothing.
-	tx, err := database.Begin()
-	if err != nil {
-		return buildMmogErrorPayload(requestName, "database unavailable")
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	// Atomic conditional deduction — see buildMmogPurchasePayload's comment
-	// for why a separate check-then-update is unsafe under concurrent
-	// requests.
-	result, err := tx.Exec(`UPDATE player_state SET premium_currency=premium_currency-?, updated_at=datetime('now') WHERE user_id=? AND premium_currency>=?`, price, pid, price)
-	if err != nil {
-		return buildMmogErrorPayload(requestName, "currency deduction failed")
-	}
-	if rows, _ := result.RowsAffected(); rows == 0 {
-		return buildMmogErrorPayload(requestName, "insufficient elite currency")
-	}
-
-	newExpiry, err := extendMembershipTx(tx, pid, durationDays, int32(time.Now().Unix()))
-	if err != nil {
-		return buildMmogErrorPayload(requestName, "membership persistence failed")
-	}
-	if err := tx.Commit(); err != nil {
-		return buildMmogErrorPayload(requestName, "commit failed")
-	}
-	pushMembershipChanged(pid)
-
-	var b []byte
-	var stack []int
-	b = protocol.AppendStringField(b, "RT", requestName)
-	b, stack = protocol.AppendObjectStart(b, stack, "result")
-	b = protocol.AppendStringField(b, fieldStatus, "ok")
-	b = protocol.AppendInt32Field(b, "eliteDays", durationDays)
-	b = protocol.AppendInt32Field(b, "premiumCurrency", premiumCurrency-price)
-	b = protocol.AppendInt32Field(b, "ExpireTime", newExpiry)
-	b, _ = protocol.AppendObjectEnd(b, stack)
-	return b
-}
-
-func buildMmogXPConversionPayload(requestName string, playerPID string, payload []byte) []byte {
-	xpAmount := protocol.FirstInt32Field(payload, 0, "XPAmount", "xpAmount", "xp", "XP")
-	if xpAmount <= 0 {
-		return buildMmogErrorPayload(requestName, "invalid XP amount")
-	}
-
-	convertTo := protocol.FirstNonEmptyString(payload, "convertTo", "ConvertTo", "currency", "Currency")
-	if convertTo == "" {
-		convertTo = "credits"
-	}
-
-	pid := normalizedPlayerStatePID(playerPID)
-	database := currentMmogPlayerStateDB()
-	if database == nil {
-		return buildMmogErrorPayload(requestName, "database unavailable")
-	}
-
-	var creditsGained, premiumCreditsGained int32
-	var success bool
-
-	if convertTo == "premium" || convertTo == "elite" {
-		premiumCreditsGained, success = convertXPToPremiumCredits(database, pid, xpAmount)
-		if !success {
-			return buildMmogErrorPayload(requestName, "XP conversion failed")
-		}
-	} else {
-		creditsGained, success = convertXPToCredits(database, pid, xpAmount)
-		if !success {
-			return buildMmogErrorPayload(requestName, "XP conversion failed")
-		}
-	}
-
-	var b []byte
-	var stack []int
-	b = protocol.AppendStringField(b, "RT", requestName)
-	b, stack = protocol.AppendObjectStart(b, stack, "result")
-	b = protocol.AppendStringField(b, fieldStatus, "ok")
-	b = protocol.AppendInt32Field(b, "xpConverted", xpAmount)
-	b = protocol.AppendInt32Field(b, "creditsGained", creditsGained)
-	b = protocol.AppendInt32Field(b, "premiumCreditsGained", premiumCreditsGained)
-	b, _ = protocol.AppendObjectEnd(b, stack)
-	return b
-}
-
-// Contract and XP conversion functions (moved from handlers package)
-
-func convertXPToCredits(db *sql.DB, pid string, xpAmount int32) (creditsGained int32, success bool) {
-	if xpAmount <= 0 {
-		return 0, false
-	}
-
-	// Calculate credits (10 XP = 1 credit)
-	creditsGained = xpAmount / 10
-	if creditsGained <= 0 {
-		return 0, false
-	}
-
-	// Atomic conditional deduction, guarded on free_xp>=xpAmount in the same
-	// UPDATE — see buildMmogPurchasePayload's comment for why a separate
-	// check-then-update is unsafe under concurrent requests.
-	result, err := db.Exec(`UPDATE player_state SET free_xp=free_xp-?, soft_currency=soft_currency+?, updated_at=datetime('now') WHERE user_id=? AND free_xp>=?`, xpAmount, creditsGained, pid, xpAmount)
-	if err != nil {
-		return 0, false
-	}
-	if rows, _ := result.RowsAffected(); rows == 0 {
-		return 0, false
-	}
-
-	return creditsGained, true
-}
-
-func convertXPToPremiumCredits(db *sql.DB, pid string, xpAmount int32) (premiumCreditsGained int32, success bool) {
-	if xpAmount <= 0 {
-		return 0, false
-	}
-
-	// Calculate premium credits (100 XP = 1 premium credit)
-	premiumCreditsGained = xpAmount / 100
-	if premiumCreditsGained <= 0 {
-		return 0, false
-	}
-
-	// Atomic conditional deduction, guarded on free_xp>=xpAmount in the same
-	// UPDATE — see buildMmogPurchasePayload's comment for why a separate
-	// check-then-update is unsafe under concurrent requests.
-	result, err := db.Exec(`UPDATE player_state SET free_xp=free_xp-?, premium_currency=premium_currency+?, updated_at=datetime('now') WHERE user_id=? AND free_xp>=?`, xpAmount, premiumCreditsGained, pid, xpAmount)
-	if err != nil {
-		return 0, false
-	}
-	if rows, _ := result.RowsAffected(); rows == 0 {
-		return 0, false
-	}
-
-	return premiumCreditsGained, true
 }
 
 type playerRibbon struct {

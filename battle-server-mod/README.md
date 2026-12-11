@@ -30,7 +30,7 @@ executable, launched headless by `dn-dedicated` with `"<map>?listen" -server
 player's game client.
 
 The rule it does not break is the one that matters: a player still runs an
-unmodified client, and `dn-launcher/` is still the only thing we ask them to
+unmodified client, and the launcher ([Dreadnought-Revival-Launcher](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher)) is still the only thing we ask them to
 install. That rule is about what we require of players, not about what a server
 operator runs on their own host.
 
@@ -56,11 +56,32 @@ engine was designed to have and then gets out of the way. It stays correct if a
 real backend ever populates the manager, because it only runs when the manager
 could not answer.
 
-## Dedicated net mode (`dn_host_dedicated.txt`) — this is what gets players out of orbit
+## Switches
 
-**Opt-in** like every host mod: an empty `dn_host_dedicated.txt` beside the
-executable, or `DN_HOST_DEDICATED=1`. Added 2026-09-24; not yet verified in a
-live match.
+The mod is on whenever it is loaded as `wer.dll`, and every feature that has
+been verified in a live match is simply on. Since 2026-11-01 only these marker
+files (beside the executable, or the matching `DN_HOST_*=1` variable) remain:
+
+| Switch | What it does |
+| --- | --- |
+| `dn_host_conquest_smoke.txt`, `dn_host_te_smoke.txt`, `dn_host_onslaught_smoke.txt`, `dn_host_havoc_smoke.txt` | Smoke tests: start the match with nobody joined |
+| `dn_host_havoc_fast_waves.txt` | Smoke tests: short Havoc waves |
+| `dn_host_no_te_spawns.txt`, `dn_host_no_te_winner_lock.txt`, `dn_host_no_te_hud.txt` | Off-switches for Team Elimination parts not yet verified live |
+| `dn_host_no_havoc_jets.txt`, `dn_host_no_havoc_respawn_block.txt` | Off-switches for Havoc parts not yet verified live |
+| `dn_host_no_ceres_buff_end.txt` | Off-switch for the Ceres buff end, not yet verified live |
+| `dn_host_no_ons_ability_slots.txt`, `dn_host_no_ons_gun_log.txt` | Off-switches for the bot controller hook (Onslaught ability guard and, since 2026-11-16, the refusal of another ship type's controller values) and the command ship gun log |
+| `dn_host_no_conquest_capture_log.txt` | Turns off the Conquest capture/speed diagnostic |
+| `dn_host_no_net_stats.txt` | Turns off the per-player network log (a hook on the engine's per-frame network path; new) |
+| `dn_host_no_member_kick.txt` | Off-switch for turning away players mmogbrain's `/battle/player` answers `member=0` for (not put into this match: a stale `YA_Connect` into a reused port; 2026-12-09, not yet verified live). With it the verdict is only logged (`membership: ...`) |
+
+A new feature gets no switch unless it is genuinely risky, and an off-switch
+is removed once a live match has confirmed its feature. The 38 removed
+switches' marker files are ignored if still present.
+
+## Dedicated net mode — this is what gets players out of orbit
+
+Always on. Added 2026-09-24; verified live the same day (players reach the
+arena).
 
 **Why players stay in orbit** (verified by disassembly and the full host log of
 a match, `run/battle-logs/battle-20260923-204528-port7777.log`):
@@ -99,9 +120,9 @@ What to look for in the host log:
 ... TeleportPlayersFromOrbit ...        and NO "that is not in orbit!" after it
 ```
 
-## The player's own fit (`dn_host_player_loadouts.txt`)
+## The player's own fit
 
-**Opt-in.** The host used to spawn every ship with its DEFAULT precast fit,
+Always on (verified live 2026-09-25). The host used to spawn every ship with its DEFAULT precast fit,
 because a client only tells the server which loadout it picked
 (`ServerPlayerClickedShipLoadout(FName)`) and this exe's server side cannot look
 the fit up: its mmog `AutoLogin` (`0x2AABCB0`) is a stub and the fleet manager
@@ -110,9 +131,10 @@ the fit up: its mmog `AutoLogin` (`0x2AABCB0`) is a stub and the fleet manager
 1. mmogbrain adds `?DNPID=<pid>` to the `YA_Connect` travel address; the host
    keeps the login URL at `UNetConnection+0x198` (verified live).
 2. On a loadout miss the mod asks mmogbrain
-   `GET http://127.0.0.1:8083/battle/loadout?pid=&id=` (loopback only;
-   `DN_MMOG_HTTP=host:port` overrides) for the record the client itself built
-   its loadout from.
+   `GET http://127.0.0.1:8083/battle/loadout?pid=&id=&match=<-MatchID>`
+   (loopback only; `DN_MMOG_HTTP=host:port` overrides; `match` is left out
+   when the host has no `-MatchID`) for the record the client itself built its
+   loadout from.
 3. It builds the loadout the way the client does (`HandleMmogbrainLoadoutAdded`,
    `0x348830`): `StaticConstructObject(UYShipLoadout)` -> `0x34D690(obj, owner+0x970, &info)`
    -> cached init data -> `AddLoadout(mgr, obj, 2)`.
@@ -120,6 +142,16 @@ the fit up: its mmog `AutoLogin` (`0x2AABCB0`) is a stub and the fleet manager
 It runs before any precast fallback (the client picks by the precast's name, so
 a registered default would shadow the fit). If mmogbrain has no record, the
 default precast is used as before.
+
+One answer is not a miss: **403** means the player owns the ship but its tier
+is not allowed in this match's fleet (mmogbrain `battleLoadoutOutsideFleet`,
+since 2026-11-10). Then nothing is registered -- no default precast either,
+which would spawn the same ship with its stock fit -- and the log says
+`player loadout: <id> for <pid> -- REFUSED by mmogbrain (tier not allowed in
+this match's fleet); no ship registered`. A stock client cannot get there: it
+is only shown the match fleet's ships, and all 1,479 picks in seven days of
+battle results were inside their match's tiers. What a refused client shows is
+not known (never produced; theory: it stays in ship selection).
 
 ```text
 [dn-host-loadout] player loadout: Default__VH_..._PrecastLoadout_BP_C for <pid> -> precast N, weapons a/b, abilities ... -> registered
@@ -149,7 +181,7 @@ connection (`PC+0x5A8` null) -- the host's own local player, whose client RPC
 would run in-process. Remote players are unaffected. Log:
 `restrictions: skipped the ClientSetPlayerRestrictions RPC to the host's local controller`.
 
-## End-of-match screen (on; `dn_host_no_eom_stats.txt` turns it off)
+## End-of-match screen
 
 Symptom: the match ends, the screen fades to black and stays black. The client
 log shows the end-of-match stage graph stopping at `SetupUIWidgets`.
@@ -166,6 +198,17 @@ ranking data to fill it with.
 
 Log: `eom stats: sent ClientSetTopPlayerMatchStats (empty, deferred) to controller …`.
 
+**Booster lines on the rewards screen (2026-11-14).** The client counts and
+labels a booster line (Win Bonus, First Win of the Day, Elite Status, Elite
+from Team, Battle Ready) only when that booster's id is in PRI+0x7B8, and
+multiplies the Elite from Team percentage by the number of names in PRI+0x790.
+Only two PRI RPCs write those fields, `ClientSetActiveBoosterIDs` (vtable slot
+`0x6B0`, body `0x5B01F0`) and `ClientSetEliteSharePlayers` (slot `0x6B8`, body
+`0x5B0230`); nothing in this exe sends them. Right after writing the reward
+pools the mod sends both to the player's PRI with mmogbrain's `booster_ids=`
+and `elite_share=` (FName globals `0x3E102B8` / `0x3E102D0`).
+Log: `eom boosters: PRI … -- ClientSetActiveBoosterIDs sent (N ids: …), ClientSetEliteSharePlayers sent (N elite allies)`.
+
 **Ordering (changed twice on 2026-09-29).** The client gathers its rewards in
 `UYEndOfMatchInitStage` (`0x32D4B0` -> `GatherEomReward` `0x340C40`), the first
 stage that `ClientStartEndOfMatchTransition` starts. Every fleet ship needs an
@@ -179,13 +222,11 @@ game's own `ClientStartEndOfMatchTransition` followed by
 Log: `eom transition: controller … held for 3000 ms`, then
 `eom transition: ClientStartEndOfMatchTransition sent … (deferred)` and
 `eom stats: sent … (empty, deferred)`.
-`dn_host_eom_no_defer.txt` (or `DN_HOST_EOM_NO_DEFER=1`) restores the old flow:
-transition, stats, then rewards.
 
 (The first attempt deferred only the stats RPC. The reports kept coming, 3 s
 before the deferred send: the gather runs at the transition, not at the stats.)
 
-## Teams, names and bot balance (on; `dn_host_no_team_sync.txt` turns it off)
+## Teams, names and bot balance
 
 Three things the host lacks because the original server build fed it match
 data. All run once a second from the game-mode timer hook (`PlayersTick`), for
@@ -201,8 +242,7 @@ every human (a player controller with a network connection):
   The mod asks mmogbrain for the display name by `DNPID`
   (`GET /battle/player`), else takes the join URL's `PlayerName=`, and calls
   the game mode's `AGameMode::ChangeName`.
-- **Bots in every mode** (`dn_host_bots_bc_only.txt` limits them to the proving
-  ground). The mod sets `m_enableSpawnAI` in every multiplayer mode, not only
+- **Bots in every mode**. The mod sets `m_enableSpawnAI` in every multiplayer mode, not only
   Bootcamp. The spawner fills teams only from the mode's own bot list
   (`gm+0x968`, count `gm+0x970`) up to its team size (`gm+0x97C`); the log line
   `bots: game mode … type N: bot list X entries, team size Y` shows per mode
@@ -224,8 +264,7 @@ every human (a player controller with a network connection):
   The mod snapshots the lists' ShipIds per match (52 in TDM) and maps an id
   not among them to the same class at the nearest tier (higher first), and a
   Havoc boss id (`…Boss01`) to its class's T5.
-- **Bot balance** (any mode with bots; `dn_host_no_bot_balance.txt` turns just
-  this off). Per team: bots = team size − humans on that team. The bot targets are the mode's fixed team size (`gm+0x97C`); nothing
+- **Bot balance** (any mode with bots). Per team: bots = team size − humans on that team. The bot targets are the mode's fixed team size (`gm+0x97C`); nothing
   subtracted the humans, so three players still got 8 bots on their side. Once
   the bots are set up, the mod calls the game's `SetTeamSizeAI` (`0x381550`)
   with `teamSize - humans`, which trims the surplus.
@@ -234,14 +273,16 @@ The first version did teams at `PostLogin` through the `ProcessEvent` hook and
 `AYPlayerController::SetTeam`. With it, only the last player to join got his
 own loadout; with it off both players' fits registered. It is gone.
 
-- **Captains** (`dn_host_no_captain.txt` turns just this off; added
-  2026-10-16, from PR #80). `GET /battle/player` also answers
+- **Captains** (added 2026-10-16, from PR #80). `GET /battle/player` also answers
   `captain=<display info>` (the string the client saved with
   `YA_SavePlayerDisplayInformation`). The mod writes it into
   `AYPlayerReplicationInfo::m_captainDisplayInformation` (`+0x758`, replicated
   with RepNotify, SDK), which the login-less host left empty, so other players'
   captains drew as the default. Not verified live: that the clients redraw the
   captain from the replicated value.
+- **Match fleet** (added 2026-11-11). `GET /battle/player` also answers
+  `fleet=<id>`, which the mod sends on as `ClientSetActiveFleetId`: see "The
+  match fleet on the client" below.
 
 Logs: `team sync: controller … TEAM=1 -- player state 0 -> 1, …`,
 `names: controller … is now "…" (from mmogbrain)`,
@@ -249,7 +290,7 @@ Logs: `team sync: controller … TEAM=1 -- player state 0 -> 1, …`,
 `bot balance: 3 human(s) on team 1; team size 8 -> team 1 bots 8 -> 5`.
 Not verified live yet.
 
-## Match results (on; `dn_host_no_match_result.txt` turns it off)
+## Match results
 
 Nothing in this exe reports a finished match -- the server build did -- so no
 match paid XP or credits. At the same moment as the eom stats above, once per
@@ -271,7 +312,7 @@ Log: `match result: <pid> team 1 final 1 kills 3 ... -> mmogbrain: outcome=win c
 `final 0` means the match result was not yet set when the transition started
 (mmogbrain logs `outcome=unknown` and pays it as a loss) -- not verified live yet.
 
-## End-of-match rewards screen (on; `dn_host_no_eom_rewards.txt` turns it off)
+## End-of-match rewards screen
 
 The rewards page was empty although mmogbrain paid: the client reads its
 numbers from two structures only the missing server build filled, and both
@@ -292,7 +333,7 @@ Not verified live yet. If the client files `ShipXpError` reports
 
 Personal stats are still sent empty (next step).
 
-## Match scores (on; `dn_host_no_scoring.txt` turns it off)
+## Match scores
 
 Every score was 0 (issue #67) while kills, deaths and damage counted: the host
 scores events from a table it copies out of the YMmogbrain subsystem
@@ -330,7 +371,7 @@ alias, and the last line shows which name the host really uses. Not verified
 live yet: `NOT loaded` or an `EXCEPTION` line means the decode path is wrong;
 `root has 0 fields` means the document did not decode.
 
-## Onslaught points (on; `dn_host_no_onslaught_points.txt` turns it off)
+## Onslaught points
 
 Onslaught (`YGameMode_Invasion`, host mode code `IVN`, `m_gameModeType` 16)
 should end when a team reaches **300 points** (`GameState_Onslaught_BP`:
@@ -353,7 +394,7 @@ points T1 .. (kills ..) T2 .. / 300`, and the end as `onslaught: team N
 reached 300 points`. If no `onslaught:` line appears in an Onslaught match, the
 mode's kills do not go through `0x375F30` and the hook does nothing.
 
-## Onslaught AI ships (on; `dn_host_no_onslaught_creeps.txt` turns it off)
+## Onslaught AI ships
 
 Onslaught's fighters, assault ships and command ship
 (`VH_ONS_AITarget{L,M,H}_Pawn_BP`, YCreepPawn) never spawned: the spawner was
@@ -421,13 +462,40 @@ ships; states ...) / drones N`. Each sampled ship line also shows its
 `+0x941` state, AI-target byte, team and controller. The AI's candidate pass
 drops states 2 and 3.
 
+Command ship and assault ship abilities (2026-10-29). The command ship's
+controller (`VH_ONS_AITargetH_Behavior_YAICtrl_BP`) is set up to launch
+Interceptor, Bomber and Fighter jets and to raise its armor when fired on
+(`m_fireAbilities`). The assault ship's (`..._AITargetM_Parent_...`) is set up
+to ram, deploy an offensive turret and boost its energy. Live hosts logged
+about 1,450 `fail ability index=0/2 : ability set to trigger inexistent pawn
+ability index=-1` per match from the command ship, and it never launched a
+jet. On the smoke host the possess (vtable `+0x668`, `0x295840`) did give
+the ships those abilities. It then caps each entry's class by the
+controller's max ability tier (`+0xAB0`, `GetCappedByTierAbility`
+`0x2FF860`). That tier was still 0, so the caps found no "T0" abilities and
+the entries went null. The game's scene spawn writes `+0xAB0` (the spawn
+entry's `+0x10`, default 5) before it possesses (`0x26A0CD`). The mod wrote it
+only afterwards, in the registration. Now it is written before possess. Then
+each entry's pawn slot (`+0x08`) is pointed at the pawn's ability of the
+entry's class. The fire code uses `+0x08` as the slot as it stands, and the
+cooked values are 0 for all four command ship entries and -1 for the assault
+ship's. Log: `onslaught abilities (after possess): ... pawn abilities 4:
+AB_DN_Pri_Jet_Interceptor_Ability_BP_C,... | fire list: [0]
+AB_DN_Pri_Jet_Interceptor_Ability_BP_C -> 0 [1] ..._Bomber_... -> 1 ...`.
+The same line comes for each command ship every 15 s (`status`). Smoke test
+(`dn_host_onslaught_smoke.txt` starts the match with nobody joined): the
+entries kept their classes and slots 0-3 / 0-2 after the AI started. No jet was
+launched there, because no enemy came in range. GUESS: max tier 5 for every
+fleet tier (the spawn entry's default). The original's per-tier value is not
+in the client.
+
 Not done yet: the NPC PlayerState, the level script's `OnNPCSpawned`, and the
 game mode's vtable `+0x978`, which the scene manager's own spawn also calls.
 `WP_ONS_AITargetH_weapon02/03_BP` have no row in the cooked `DN_Weapons_OTS_DT`
 table ("Weapon Data ... Couldn't be found"). The command ship's main gun
 (`weapon01`) does have one.
 
-## Conquest score (on; `dn_host_no_conquest_score.txt` turns it off)
+## Conquest score
 
 No Conquest (TER) match ever ended on our hosts. All of them ran until the reaper
 killed them. The rule, from Grey Box's 2018 preview: every 10 s each team adds
@@ -470,17 +538,284 @@ once the match runs, the mod:
 Log: `conquest: capture point CapturePoint_TER_A -- index 0, owner 0 ...
 active 1` per point, then `N capture points set up; ... tile map N tiles`.
 
-A team's territory is its tiles in that map plus its ships' claimed tiles.
-Its percentage is its share of both teams' claimed tiles. This was the
-operator's choice on 2026-10-08. As a share of the whole grid, teams held 5-23%,
-and a 12-minute match stood at 736 vs 1050 when the players left. There is no
-time limit: the operator reports the Conquest clock counts up. Those
-come from the GameState's own per-ship pass, pawn `+0x858`. The every-10-s line
-shows both. `GameMode_TER_BP` sets no `m_maxMatchTime` (`+0x884`), unlike the
-other modes, which set 20 minutes. Its value is logged, and the mod leaves it
-alone.
+**Which tiles count (corrected 2026-10-28).** The GameState tick keeps four tile
+maps: the capture points' influence (`+0x1EF8`), the ships' claims (`+0x1F48`),
+the links (`+0x1F98`, on because `m_bAllowTerritoryLinking` is 1) and the
+territory itself (`+0x1EA8`). After each pass over the ships, the tick builds
+the territory map: the point map, plus every link tile that beats it, plus the
+ship map. A ship's claim already leaves out tiles a stronger enemy influence
+holds: the patch notes' "influence overlap ... negate a portion of their
+claim". Until now the mod counted the point map plus each ship's `+0x858`. That
+missed every link tile. It also took a team's share of the claimed tiles, so the
+two teams always added up to 100. That was the operator's choice on 2026-10-08,
+made when the whole-grid share of those incomplete counts moved too slowly.
 
-## Bots spawned before the match starts (on; `dn_host_no_npc_ai_start.txt` turns it off)
+The original is the whole grid. The patch notes give a team "the percentage of
+overall territory", and the HUD (`UI_TER_HUD_WBP`) draws a neutral-area bar
+between the two teams' bars (`m_neutralAreaScoreBarWidget`). So the mod now
+counts `+0x1EA8` and writes each team's tiles out of the grid's (30 x 30 = 900).
+(The operator's claimed-share rule was removed 2026-11-01; it was never used live.)
+Matches will run longer than they did. GUESS: rounding to the nearest percent.
+
+There is no time limit: the operator reports the Conquest clock counts up.
+`GameMode_TER_BP` sets no `m_maxMatchTime` (`+0x884`), unlike the other modes,
+which set 20 minutes. Its value is logged, and the mod leaves it alone.
+
+Log, every 10 s: `conquest: territory T1 x% T2 y% (a/b of 900 tiles; N in the
+territory map, points .., ships' own claims .. from S) -> score ... ;
+TerritoryContribution checked for S ship(s)`.
+
+Test switch: `dn_host_conquest_smoke.txt` starts the match 20 s after arming, on
+a host nobody joined. It calls `StartMatch` (vtable `+0x660`), then the
+GameState's match-started setter `0x380F70`. Smoke run 2026-10-28, Gorge:
+capture points set up, territory map 26 tiles (the two bases), score climbing,
+no errors.
+
+## Conquest personal score
+
+The scoring table has four Conquest rows:
+
+- TerritoryContribution ("TERRITORY HELD", ribbon ASSAYER);
+- TerritoryCleared ("HARVESTER": kill a ship holding territory);
+- TerritoryCapturedPoint ("POINT SECURED");
+- TerritoryProtectCP ("POINT DEFENDED": kill near your own point).
+
+No Conquest host ever scored one. Their checks belong to
+`UYScoringEventManager_Territory` (`0x614A90`, a child of the MP manager). Its
+init (`0x422980`) runs the MP init, then binds the checks:
+
+- `CheckTerritoryCleared` and `CheckProtectCP` to the kill delegate that every
+  kill broadcasts;
+- `CheckTerritoryConquered` to `+0x670`;
+- `CheckTerritoryCapturedPoint` to `+0x750`.
+
+Nothing in the exe creates that class. Every multiplayer game mode makes a plain
+`YScoringEventManager_MP` in `0x369AF0` / `0x369A20`, and the Territory game mode
+overrides nothing but its destructor. Nothing broadcasts `+0x670` or `+0x750`
+either. So the mod:
+
+- has those two creators make the Territory manager for a `YGameMode_Territory`
+  (same outer, name and init), so kills reach the two kill checks on their own;
+- at each 10-s score update, runs `CheckTerritoryConquered` for every live ship
+  the GameState counts. The game's check scores when the ship holds more than
+  60% of its potential territory: the row's `VAL(0.6;0.75)`, where 0.75 is the
+  cut for each ally whose radius it is in. GUESS: this interval.
+- after a capture (`YCapturePoint::OnCaptured` `0x55E0D0`, not the silent setup
+  path), runs `CheckTerritoryCapturedPoint` for the controller of each of the
+  new owner's ships in the point's radius. That is the list the exe builds for
+  its own owner-change delegate (`0x542990`).
+
+Log:
+
+- `conquest scoring: game mode ... -- scoring manager ...
+  YScoringEventManager_Territory ... enabled 1`, seen on the smoke host;
+- `conquest scoring: CapturePoint_TER_A captured by team N --
+  TerritoryCapturedPoint checked for K capturer(s)`;
+- the counts on the `ending the match` line.
+
+The awarded events reach the ribbon counts (`ev=`) like any other. Not yet
+verified in a played match.
+
+What the exe and Blueprints already do, and the mod leaves alone:
+
+- capture speed by class and contested halts (`0x5583F0`);
+- control-point counts (GameState interface `0x3732D0` / `0x36A010`);
+- capture comms (`#Station_Captured_%i`);
+- the home-base spawn buff: `CapturePoint_TER_BP` adds the game mode's
+  `SpawnprotectionTER` feat to friendly ships within 4000 of a locked base,
+  every second;
+- each client's own minimap territory: `OnRep_StationIndex` runs the GameState
+  point setup on clients too (`0x54FD60`).
+
+Live result 2026-10-29: Harvester (TerritoryCleared) fires: 12 and 13 in the
+two Skybridge matches. Territory Held fired 0 times in 3,890 checks, and Point
+Secured 0 in 15. The ending line now carries `best claimed/potential`, which
+is the highest ratio the Territory Held check saw against its 0.60 bar. The
+capture line names the capturers' controller classes, so a bot capture (which
+reports no player result) can be told apart.
+
+## Captured points' territory
+
+Players reported on 2026-10-29 that the capturable points "should claim a lot
+of map for your team" and never did. The points flip (6 and 9 captures in the
+two Skybridge matches), but the point map logged `points 33/33 of 66` in every
+update of both: the bases' tiles, and nothing for A or B.
+
+Verified in the exe:
+
+- Each of the GameState's influence sources (`gs+0x1FE8`, 0x40-byte entries)
+  keeps its own copy of the point's team at `+0x00`. The setup `0x39F750`
+  writes it once, while A and B are still neutral. The tile map `0x3ACB60`
+  reads only that copy.
+- Only GameState_TER vtable `+0x838` = `0x3A2610` updates the copy. Its
+  arguments are the team, the station index, the `FString*` letter, and a
+  `TArray<AController*>*` of capturers. It rewrites the copy, rebuilds the map
+  and plays the "secured" voice lines. Nothing in the exe calls it.
+- The capture's own path (`0x55E0D0` -> point vtable `+0x5F0` = `0x536510`)
+  rebuilds the map from the stale copy. It tells the GameState only through the
+  first local player controller's `CapturePointOwnerChanged` (`+0x1008`, an
+  empty `ret`). That is the client minimap path.
+
+So after a capture the mod calls `0x3A2610`. The arguments are the point's
+owner (`+0x450`), index (`+0x3E4`) and `m_UILetter` (`+0x3D0`), plus the
+capturing team's controllers in range. Once a second, any point whose copy
+still disagrees is synced with no capturers. Links to the point (`+0x1F98`)
+follow the copy.
+
+Smoke run 2026-10-29, Skybridge, with a test step that hands point B to team 1:
+the point map went from 33 to 169 team-1 tiles, and the team-1 territory from
+33 to 248 tiles (4% to 28%). The other 79 tiles are the link from the team-1
+base to B. Log line:
+`conquest: CapturePoint_TER_BP2 (index 1) owner 0 -> 1 (...) -- GameState told
+(0x3A2610); point map T1 33 -> 169, T2 33 -> 33 tiles`.
+
+## Conquest spawns
+
+Players reported on 2026-10-29 that they "spawned into enemy team twice" and
+saw enemies spawn near their own team. Verified in the exe and maps:
+
+- Respawns use YGameMode's chooser `0x36C1A0` (vtable `+0x5F0`). It takes every
+  active start whose `m_team` (`+0x3F0`) is none or the player's team. It then
+  asks the mode whether the start suits it (`+0x8B8`). With
+  `m_useSpawnScoring` (`+0x6A3`) off, it picks one at random.
+- `GameMode_TER_BP` is the only mode Blueprint with `m_useSpawnScoring` off.
+  Territory's `+0x8B8` is the shared `return true` stub. Only Invasion's
+  (`0x3756A0`) filters, admitting `m_gameMode` (`+0x418`) 1..2 (ALL, TDM).
+- The `_Territory` sublevels tag their starts YGMF_TER with a team (Skybridge
+  8+8, Gorge 13+13; the enum is NONE/ALL/TDM/TE/TER = 0..4, and the
+  constructor `0x5A8E50` defaults to ALL). The persistent level keeps the other
+  modes' starts, and all of them are active. `MP_Skybridge_P` has 90 TDM and 47
+  TE starts with no team, spread over the whole map.
+
+So for a `YGameMode_Territory` the mod switches off (`m_active` `+0x424`) every
+start tagged for another mode, for the duration of the game's own choice, and
+then restores them. If no start is left, the unfiltered choice stands and the
+log says `FALLBACK`.
+
+GUESS: the server build's Territory mode filtered for ALL and TER, the way
+Invasion filters. The exe has only the stub.
+
+Log, first 40 choices per match:
+`conquest spawns: <controller class> ... -> <start> (mode m, team t); N
+other-mode start(s) hidden, K ALL/TER start(s) active`. On the smoke host the
+local controller got `Orbit_YPlayerStart_T1 (mode 1, team 1)`, with 153 hidden
+and 16 left.
+
+Bots: Conquest also logs where each scene NPC slot spawns
+(`bots: conquest NPC slot i spawns at <actor> (...) (x, y, z) mode m team t`).
+That is the diagnostic for the report of bots "standing still 9k meters away
+from the playable map".
+
+## Capture and ship-speed log (on; `dn_host_no_conquest_capture_log.txt` turns it off)
+
+Player report, 2026-10-29: on Skybridge (solo, with bots) flying into A or B
+captured nothing. Bots were also slower than a player's heaviest Dreadnought.
+The same evening on Gorge, two players captured A and B (capturers
+`VH_YPlayerCtrl_TER_BP_C`), so player captures do work. This log is meant to
+show which condition stopped them. Read in the exe (`0x5583F0`, `0x536A00`):
+
+- A ship counts only if its centre is within `m_overlapRadius` (`+0x404`).
+- A ship in state (`+0x941`) 2 or 3 does not count.
+- Each counted ship adds its influence (`+0x438`) to its team's slot.
+- Two teams with influence = contested (`+0x4A1`): no progress for either.
+- Progress grows by influence × `m_captureSpeedUpTimePerSecond` +
+  `m_captureReductionTimePerSecond` per second, after draining another team's
+  progress first, up to `m_timeToOwn`.
+
+The visible range sphere is scaled to `m_overlapRadius` (the BP's construction
+script). From the maps:
+
+| Map | A / B radius | Time to own |
+| --- | --- | --- |
+| Gorge (`CapturePoint_TER_A` / `_B`) | 4500 | 20 s |
+| Skybridge (`CapturePoint_TER_BP3` is **A**, `_BP2` is **B**) | 4000 | 30 s (BP default) |
+
+Smoke host, Gorge: speed-up 1.00 and reduction 1.00 per second, objective
+teams [1,2].
+
+Log lines:
+
+- At set-up: `conquest capture: <point> -- radius r, time to own t s, ...`.
+- Every 2 s while a human ship is within 1.5× the radius of an unlocked point:
+  `conquest capture: <point> owner o capturing c (prev p) idle|being captured
+  [CONTESTED] progress x/t, influence T1 a T2 b, n counted -- near: <class> T<team>
+  [HUMAN] <distance/radius>r infl <influence> state <s> [counted]; ...`
+- Every 30 s for every ship: `conquest speed: <class> T<team> [HUMAN] -- N
+  units/s average over 30 s`.
+
+Bot difficulty, checked: in a Legendary match the bots are the game mode's
+Legendary entries (tier 4-5 ships). `?FleetTier=5` sets the GameState fleet
+type to 3 (`0x3A55E0`), and the team fill (`0x3678F0` -> `0x373C90`) drops
+every bot entry of another tier. `YNPCAIController::GetAIDifficultyLevel`
+(`0x28AA40`) returns the same fleet type, but no Blueprint in the content
+calls it. The host also runs at about 60 frames per second (frame counter in
+the Skybridge log).
+
+## Captured territory on the players' minimaps (2026-11-04)
+
+A player on Gorge: "Capturing A and B does not give visibly marked team-color
+territory on the minimap, though points do still apply and increase" -- in the
+original, a captured point coloured a large area around it. The host counted
+that territory (point map T1 5 -> 131 tiles after B); the clients never got it.
+
+Each player's game state keeps its own copy of every point's team in its
+influence sources, and only `OnCapturePointHasBeenCaptured` (0x3A2610) updates
+it. That is a reliable NetMulticast RPC of YGameState_TER (exec 0x7629E0,
+flags 0x24CC0; params team byte +0, cpIdx int +4, capturePointName FString +8,
+objectiveCompletedController TArray +0x18). The mod called its body on the
+host only; it now sends the RPC through ProcessEvent, so every client rebuilds
+its territory (and hears the "secured" voice lines), and calls the body itself
+only if the host's copy did not change. Log: `multicast
+OnCapturePointHasBeenCaptured sent (ran here too)`. Smoke host: a bot capture
+of A sent it, host map T1 5 -> 96 tiles, no exception. Not yet seen on a
+player's minimap.
+
+## Capture points on the client HUD (2026-11-02)
+
+Player report, Gorge (Red Sands), Legendary, 2026-11-02 18:19: A and B do not
+show on the minimap, the team bases have no flags, and sitting in a capture
+sphere does nothing. The host log disagrees: the player captured A at 18:22:07
+(`CapturePoint_TER_A ... owner 0 -> 1`, capturer `VH_YPlayerCtrl_TER_BP_C`), and
+bots captured A and B after that. The server captured; the client was never
+told where the points were.
+
+Verified in the exe:
+
+- A client adds a point to its player controller only from
+  `OnRep_StationIndex` (`0x54FD60`). That calls the point's vtable `+0x5E0`
+  (`0x554680`), which calls `AYPlayerController_TER` vtable `+0xFD8`
+  (`0x5BEBB0`), which files the point by `m_stationIndex`. The point's
+  BeginPlay (`0x535660`) registers it only in standalone.
+- `AYPlayerController_TER::SetYPawn` (`0x5C33E0`) hands that list to the HUD
+  once, for the first pawn (`UYHUDWidget_Territory::PostInitializeFromPC`
+  `0x48D330`, "received %d capture points"; flag at widget `+0x498`).
+- The HUD builds every minimap and viewport marker, team bases included, from
+  that copy (`0x484040`).
+
+The mod gave the points their index only once the match ran, after the
+pre-match countdown. Every player already had their orbit pawn by then (host
+log: first pawn 18:20:25, points indexed 18:21:45), so every HUD got 0 points.
+
+The mod now sets the points up as soon as they exist, before the match
+starts. This is safe on the server: a point's tick captures only while the
+match runs (`0x55F030`), and the score starts with the match.
+
+New log line: `conquest: capture points set up before|after the match started`.
+
+Smoke host, Gorge, nobody joined:
+
+- the points are set up 10 s after the host arms, before the match starts;
+- after the match starts, territory counts from the point map;
+- the smoke flip of A to team 1 claims its tiles (point map 5 -> 96);
+- the score climbs, and no exception is logged.
+
+Not verified in a played match. The player should see A, B and both base
+flags on the minimap, and capture progress on screen.
+
+Not looked at yet: enemy ship icons drawn blue on the minimap after a
+respawn (same report, 2026-10-29).
+
+## Bots spawned before the match starts
 
 Conquest and Onslaught bots sat still (operator, 2026-10-08). An NPC
 controller is born halted (`+0xAFA`) until `0x288AE0` starts its AI. In the
@@ -502,7 +837,7 @@ Diagnostic: two Amirani Onslaught matches logged 47,490 and 119,500
 about +-2^19 units, whose movement no longer replicates. Any bot or Onslaught
 ship that far out, or with a NaN position, is now logged once: `far away: ...`.
 
-## Veteran / Legendary command ship guns (on; `dn_host_no_ons_gun_rows.txt` turns it off)
+## Veteran / Legendary command ship guns
 
 The Recruit command ship shoots, but the Veteran and Legendary ones don't
 (operator, 2026-10-08). Each tier carries its own gun:
@@ -516,7 +851,135 @@ found") and never fire. The mod hooks `UYWeaponGroup::LoadWeaponDataTableRow`
 GUESS: the lost rows were copies of `weapon01`'s. Log: `command ship gun: no
 weapon row for WP_ONS_AITargetH_weapon02_BP; using ...`.
 
-## Original match XP (on; `dn_host_no_event_xp.txt` turns it off)
+## Bots: own ship type's controller values only, and bot tuning per mode (added 2026-11-16)
+
+How a bot thinks, from the cooked assets and the exe: its AI controller is a
+Blueprint of `YNPCAIController`, one per ship type and mode
+(`Generic/GameModes/<mode>/AIShips_<mode>_{Rec,Vet,Leg}` names it per ship).
+There is no skill level: Recruit / Veteran / Legendary only pick the ship tier
+(`m_aiSpawnTierRules`), and `Feats_AI_difficulty` is a placeholder nothing
+reads. The controller's graph switches between sibling classes that only carry
+other numbers (UnderFire, Flee, SkirmishShort, Escort): it queues a behaviour
+whose `m_newControlValues` names the class, `0x28E340` takes the next
+behaviour of the controller's scene entry and `0x29C5F0` copies that class's
+default object (class `+0xF8`) onto the live controller, fire list included.
+
+**Another ship type's values are refused** (same hook and off-switch as the
+Onslaught ability slots below). In 46 of the last 60 Team Deathmatch host logs
+the game itself complained:
+
+```
+VH_TDM_SniperLightHunter_Flee_YAICtrl_BP_C: controller assigned by behavior tree does not have
+ability activation rules for all abilities of ship DreadnoughtMediumT4 spawned with tier 4 : abilitiesIndexesInUse: .
+```
+
+A light sniper's flee values on dreadnoughts (about 80% of the cases), assault,
+support and scout ships: a fire list none of whose rules fits the ship, so it
+uses no ability while that lasts. Which queue hands the ship the sniper's
+behaviour is NOT traced, and how long a ship stayed that way was not measured.
+No controller Blueprint names a class of another family (all 450 cooked
+controllers checked), so a refused application is never one a Blueprint asked
+for. A family is the class right under `VH_YAICtrl_BP_C` or the native class
+(`VH_Dread_YAICtrl_BP_C`, `VH_Sniper_...`, `VH_Assault_...`); an application is
+refused only when both classes have one and they differ, and the ship keeps the
+values it has. Log: `bot controller: REFUSED <values class> for <controller>
+flying <pawn> (refusal n, caller RVA ..., scene index ..., behaviour ...)`, the
+first 40 and every 100th. NOT verified live.
+
+**Bot tuning per hosted mode.** Three percentages from mmogbrain's Game modes
+page (`GET /battle/bots?mode=<the host's -GameMode=>`, loopback, asked once per
+host; `DN_BOT_TUNE=aim,reaction,abilities` overrides it on a test host) scale
+the default objects of the controller classes, where every spawned controller
+and every later change of values copies from:
+
+| Setting | Scales | Evidence |
+| --- | --- | --- |
+| aim error | `m_shootBaseOffset` (`+0x8AC`), `m_shootDistOffset` (`+0x8B0`) and the secondary weapon's pair | the miss radius is base + distance x dist (`0x2B23B0`) |
+| reaction time | `m_perceptReactTimeBase/Rand`, `m_reacquireTargetBaseTime/RandomTime` | GUESS: meaning read from the names |
+| ability use | `m_chancePerCheck` (`+0xB4` of each `0xD0`-byte `m_fireAbilities` entry), capped at 100 | offset from the struct's registration (`0x848500`); GUESS: a percent chance per check |
+
+100/100/100 is the original game and changes nothing; that is what a mode has
+until the operator sets something else, and what the host falls back to when
+mmogbrain does not answer. These values are an operator setting, not original
+data. Property offsets come from the engine's reflection and must match the
+two the exe was read for, or nothing is changed. Smoke host 2026-11-16 (TDM,
+Legendary, `DN_BOT_TUNE=50,60,150`): layout `+0x8AC +0x8B0 +0x9F4 +0x9F8`,
+`+0x4C0 +0x4C4 +0x99C +0x9A0`, fire list `+0x860`; 83 controller classes and
+591 ability rules scaled; `VH_ONS_AITargetM_Parent` read aim base 250, react
+base 2.0 and 4 chance rules, as its asset says. Whether bots then play better
+is NOT verified: no bot spawns on a host nobody joined. Log: `bot tuning: aim
+error N%, reaction time N%, ability use N% (mmogbrain, mode "TDM")`, then
+`bot tuning: <class> -- aim base a -> b, ...` for the first 12 classes and
+`bot tuning: N controller classes tuned so far`.
+
+## Onslaught ability slots (on; `dn_host_no_ons_ability_slots.txt` turns it off)
+
+After the possess fix the command ship still launched no jets and the assault
+ship never rammed (tester, 2026-10-30). Host logs from 2026-11-01 show the pawn
+with all its abilities and the fire list with its slots right after possess.
+Once the fighting starts, the same match logs 549 `fail ability index=0/2 :
+ability set to trigger inexistent pawn ability index=-1`.
+
+The cause is in the exe:
+
+- **The fire loop trusts a stored slot.** The fire loop (`0x2AA9D0`) takes the
+  pawn slot from each fire-list entry's `+0x08` whenever the controller has no
+  data asset (`+0x710`). With a data asset it looks the slot up by class every
+  time.
+- **A behaviour change replaces the fire list.** The NPC tick (`0x2A9300`)
+  applies a controller class's values to the controller (`0x29C5F0`). That
+  copies the class default's fire list, `m_maxFireDistance` and more. It looks
+  the slots up only to build a warning.
+- **The parent blueprints store −1.** `VH_ONS_AITargetH_Parent_YAICtrl_BP` (and
+  the assault ship's parent) cooks `m_abilityIndex = -1` into every entry.
+
+So the mod hooks `0x29C5F0` and looks each slot up again by class after every
+application, the way the data-asset path does.
+
+The same live match showed something worse. At 19:58 the team 1 command ship's
+fire list held a **sniper** controller's abilities
+(`AB_SN_Pri_FireMode_Rapid_Ability_T5`, …), all at −1. That was a second after
+the game spawned one of its bots. Its 549 errors were those entries.
+
+The route that carried the sniper's class is not traced. The candidates are
+`NextBehaviour` `0x28E340` (the scene entry at the controller's own `+0xAAC`),
+the scene advance `0x2685F0`, the NPC tick states 17–19 and `SetProperties`.
+`AddNPCSpawn` only appends, and bot spawns take fresh entries.
+
+So the hook refuses any class that is not `VH_ONS_AITarget*` for these ships.
+Log: `onslaught abilities: REFUSED <class> for <ship> (caller RVA 0x…, scene
+index N, behaviour N, location …)`. The caller RVA names the path for the next
+step.
+
+Log for an applied class: `onslaught abilities: <class> applied to <ship>
+(caller RVA 0x…) -- fire list slots -1,-1,-1,-1 -> 0,1,2,3 (4 of 4 found), max
+fire distance N`.
+
+## Command ship gun log (on; `dn_host_no_ons_gun_log.txt` turns the log off)
+
+Since 2026-11-05 the `YPawn::TakeDamage` hook is installed on every host
+whatever the switch says: the fair-play damage check (below) uses it.
+
+A diagnostic for the tester's report that the Legendary command ship "hits way
+weaker" from farther away. The cooked data points the other way.
+
+- **Projectile rows.** The tiers' guns differ only in their projectile rows.
+  High damage is 400 / 700 / 1000 (Recruit / Veteran / Legendary) up to 6000
+  units. Medium is 200 / 300 / 500 up to 12000 units. Low is 100 / 150 / 200
+  beyond that.
+- **Fire distance.** The controller fires out to `m_maxFireDistance`. The
+  native default is 20000 (ctor `0x276EA0`), and neither command ship
+  Blueprint overrides it.
+
+It is not settled statically which of the gun's two rows the host applies: the
+weapon row (75 flat) or the projectile row. So the mod hooks `YPawn::TakeDamage`
+(`0x59BAF0`) and sums every command ship hit by tier, victim kind and distance
+band.
+
+Log, every 30 s: `onslaught gun: Legendary command ship -> player ships, N hits
+in 30 s -- <6000: n hits, avg A asked / D dealt; ...  max distance M`.
+
+## Original match XP
 
 mmogbrain serves the ORIGINAL scoring table (the datamine's 1.11.1 / 1.12.0
 tables, `data/scoring/ScoringTable.json`), XP and credits per event included.
@@ -554,10 +1017,9 @@ it with the asking manager.
 [dn-host-loadout] FindLoadoutByID miss for ... -> after registering: FOUND
 ```
 
-## AI in the proving ground (`dn_host_bc_ai.txt`)
+## AI in the proving ground
 
-**Opt-in.** Empty `dn_host_bc_ai.txt` beside the executable (or
-`DN_HOST_BC_AI=1`). Verified live 2026-09-24.
+Always on. Verified live 2026-09-24.
 
 The proving ground is game mode BC (`YGameMode_Bootcamp`, `EYGameModeType` 18).
 Its blueprint carries 45 NPC entries, but every spawn path (game-mode virtual
@@ -579,10 +1041,9 @@ game does the rest: at the 50 s mark both teams fill (T1 7 + the player, T2 8).
 Known noise: "No mmog tier data available for spawning AI ships, using default
 hardcoded data" (the host never logs in) and content warnings from the AI data.
 
-## Player ship physics (`dn_host_ship_physics.txt`)
+## Player ship physics
 
-**Opt-in.** Empty `dn_host_ship_physics.txt` beside the executable (or
-`DN_HOST_SHIP_PHYSICS=1`). Verified live 2026-09-24: without it a player's ship
+Always on. Verified live 2026-09-24: without it a player's ship
 moved on their screen but snapped back to a stale spot on every server
 correction (e.g. after firing or an ability).
 
@@ -603,118 +1064,18 @@ untouched.
 [dn-host-loadout] ship physics: movement component ... is a remote player's ship; cleared ...
 ```
 
-## DISABLED: fleet tier (`dn_host_fleet_tier.txt`)
+## Removed: fleet tier and post-login spawn
 
-**Disproved 2026-09-24 and switched off in code**; the marker is now ignored and
-the log says so. The gate below reads the **pawn**, not the PlayerState: the
-caller (`0x3838D1`) passes an IsA-checked element of an array of pawns, and the
-null branch logs "Trying to teleport into level a null YPawn!". `+0x948` on
-`AYPawn` is an unreflected native field -- the pawn's own orbit state -- and the
-SDK's `m_highestFleetUnlocked` merely shares the offset; the real PlayerState
-constructor (`0x5A8820`) already sets that to Recruit. So writing `+0x948` at
-`TeleportPlayerIntoLevel` forced the pawn's orbit flag, which is faking the
-gate. The analysis below is kept as a record of how that was reached.
+Both were removed from the code on 2026-11-01; git history keeps them. Neither
+ran on a live host.
 
-### Original section (superseded)
-
-**Off by default.** Enable with an empty `dn_host_fleet_tier.txt` beside the
-executable, or `DN_HOST_FLEET_TIER=1`.
-
-The orbit teleport is gated on one byte:
-
-```
-FUN_3D92A0:  cmp byte ptr [rdx+0x948], 0 ; jne proceed
-             -> "Trying to teleport into level player %s that is not in orbit!"
-```
-
-`+0x948` is `AYPlayerReplicationInfo::m_highestFleetUnlocked`, an `EYFleetType`
-declared in `YMmogbrain_Structs.h` (`None=0 Recruit=1 Veteran=2 Legendary=3`).
-It is `EYFT_None` on a host that never logged in, so **nobody is ever teleported
-and the client sits in the orbit screen** — measured live, and the reason the
-spawn bypass below was not sufficient on its own: the host spawned four pawns
-for the player and the client stayed in orbit regardless, because the only thing
-that takes a client out of orbit is the teleport.
-
-This sets the tier to `EYFT_Recruit` **when, and only when, the host has none**.
-It never overwrites a value the engine already has — the same rule the
-`FindLoadoutByID` hook follows, and what keeps it correct if a real tier ever
-arrives.
-
-**Where it is written, corrected 2026-08-15.** It used to be written from
-UFunction trigger points (`PostLogin`, `ServerReadyForJoining`, …) reached
-through a `ProcessEvent` hook. Measured on a live host, **none of them ever
-ran**: `ProcessEvent` hooked successfully and `EnsureFleetTier` then logged
-nothing at all — not even one of its failure paths, which all log. `K2_PostLogin`
-resolves on the base `GameMode` and is never dispatched through `ProcessEvent`
-here. The fix had never once executed.
-
-It is now written in a hook on **`AYOrbitTransitionManager::TeleportPlayerIntoLevel`
-(RVA `0x3D92A0`)** — the function that reads the gate, which the same host log
-proves runs once per player. No reflection, no GObjects scan, no guess about
-when a `PlayerState` exists: the engine hands over the exact object it is about
-to test, at the moment it tests it. The old trigger points are retained and
-still log, so if they ever start firing it will be visible.
-
-The gate was re-verified by disassembly rather than inherited from notes:
-
-```
-0x1403d92b6  test rdx, rdx
-0x1403d92b9  jne  0x1403d9303        ; a null PRI logs a different message
-0x1403d9303  cmp  byte ptr [rdx+0x948], 0
-0x1403d930a  jne  0x1403d9393        ; -> teleport proceeds
-```
-
-The format string has two identical `.rdata` copies (`0x142edaf90`,
-`0x142edb0a0`) and exactly one xref, to the second — the wrong-copy trap in
-`CONTRIBUTING.md`.
-
-Why this is supplying data rather than faking a check: the engine computes this
-tier from the YMmogbrain module (`FUN_3A5831`, which logs
-`EYFleetType::EYFT_Recruit: no FleetType override - FleetTier=%d`) and cannot
-here, because the host holds no mmogbrain data at all. Recruit is the floor —
-what a player who owns any fleet has unlocked, and every player who reaches a
-battle server owns one.
-
-**Honest limit:** Veteran and Legendary players are under-reported as Recruit.
-If a real tier ever reaches the host, this defers to it.
-
-**Prefer this over the spawn bypass below.** It lets the *normal* orbit flow
-finish, so players keep ship selection.
-
-## Optional: post-login spawn (`dn_host_postlogin.txt`)
-
-**Off by default, and a bigger change than the loadout fix.** Enable with an
-empty `dn_host_postlogin.txt` beside the executable, or `DN_HOST_POSTLOGIN_SPAWN=1`.
-
-Registering the loadouts gets a player a **pawn** — the host spawns them and
-`SetYPawn` assigns it — but they still never reach the map, because the orbit
-teleport is gated on `AYPlayerReplicationInfo::m_highestFleetUnlocked`
-(`+0x948`, an `EYFleetType` from `YMmogbrain_Structs.h`). It is `EYFT_None` on a
-host that never logged in, and no backend payload can change that, because the
-host holds no mmogbrain data at all (AGENT-CHAT S39, S40).
-
-This switch does not satisfy that gate. It skips the orbit flow: it hooks
-`PostLogin`, sets the controller's active loadout, and calls the engine's own
-`ServerRestartPlayer()`, which asks the GameMode for a PlayerStart and spawns
-there. That path never enters `UYPlayerOrbitComponent` and never reads the fleet
-tier. The approach is taken from `dread-sdk`'s server mod, which the operator has
-played real matches with (S42).
-
-**What it costs:** the player no longer picks a ship in orbit — everyone spawns
-in one configured hull (`g_postLoginLoadoutIndex`, default Assault Medium T1).
-That is a real regression in behaviour and the reason this is opt-in and
-separate. If the orbit path can ever be made to work, prefer it.
-
-**How it hooks:** `UObject::ProcessEvent`, vtable index `0x35`. The three
-UFunctions it needs (`K2_PostLogin`, `GetLoadoutManager`, `ServerRestartPlayer`)
-are resolved once at install by walking GObjects, so the hot path is a single
-pointer comparison per reflected call — no string work.
-
-**Not yet verified against a running host.** It is written from the SDK dump's
-offsets (`m_activeLoadout` at `0x0208`) and dread-sdk's proven sequence, but it
-has not been built or run. Expect to read the `[dn-host-loadout] post-login:`
-lines on the first attempt; every failure path logs why and stands down rather
-than continuing.
+- **Fleet tier.** It wrote `+0x948` to get players past the orbit teleport. That
+  was disproved on 2026-09-24: the gate reads the **pawn's** own orbit state,
+  not `m_highestFleetUnlocked`, so the write faked the gate. The real cause was
+  the net mode (see "Dedicated net mode").
+- **Post-login spawn.** `dread-sdk`'s route: hook `PostLogin` and call
+  `ServerRestartPlayer`, skipping the orbit flow and ship selection. Never
+  needed once the net mode was fixed.
 
 ## What does NOT belong here
 
@@ -742,10 +1103,8 @@ player record, it belongs in the other repository.
 
 - **Optional at runtime.** The stack must build, start and run a match with this
   directory absent or the DLL not deployed. `dn-dedicated` must not require it.
-- **Opt-in on the host.** The existing marker-file switch
-  (`dn_server_loadout.txt` beside the executable) is fine and is the right shape
-  — our spawner does inherit its environment (`buildEnv`, S10.5), but a file
-  survives however the operator starts the service.
+- **Few switches.** Since 2026-11-01 the mod is on whenever it is loaded, and
+  every feature verified live is simply on. See [Switches](#switches).
 - **Its own build.** Windows/MSVC, not wired into `go.work`, not built by
   `scripts/setup.sh`.
 - **Evidence in the commit body**, per `CONTRIBUTING.md`: the RVAs, what was
@@ -783,16 +1142,11 @@ from the executable's own directory first:
 
 1. Copy `build/dn_host_loadout.dll` next to `DreadGame-Win64-Shipping.exe`,
    renamed to `wer.dll`.
-2. Create an empty `dn_server_loadout.txt` in the same directory.
-3. Create an empty `dn_host_dedicated.txt` in the same directory, so players
-   can leave orbit (see "Dedicated net mode" above).
-4. Create an empty `dn_host_bc_ai.txt` for bots in the proving ground, and an
-   empty `dn_host_ship_physics.txt` so player ships are simulated on the host
-   (see the two sections above).
 
-Steps 1 and 2 are required for the loadout fix; step 3 for the orbit; step 4
-for bots and for player movement. Each can
-be undone by deleting a file.
+That is all. No marker files are needed since 2026-11-01: the old
+`dn_server_loadout.txt`, `dn_host_dedicated.txt`, `dn_host_player_loadouts.txt`,
+`dn_host_bc_ai.txt` and `dn_host_ship_physics.txt` are ignored, as their
+features are always on. To take the mod off a host, remove `wer.dll`.
 
 The four `WerReport*` exports are no-op stubs. The engine only calls them while
 writing a crash report, and a host writing a crash report has already lost the
@@ -805,7 +1159,6 @@ checked twice:
 - `game-manager`'s spawner is the only thing that passes `-MatchID=`, so its
   absence identifies a client. On a client the DLL returns from `DllMain`
   without reading the game's memory, installing a hook, or writing a line.
-- Without `dn_server_loadout.txt` it stands down on a host as well, and says so.
 
 ## What it logs
 
@@ -860,52 +1213,42 @@ Two of these have a trap attached, both of which cost real time to find:
 - **Type 2, not 4.** The validity gate at `0x33C680` rejects loadouts recorded
   as type 4.
 
-## End-of-match stack probe (diagnostic; opt-in via `dn_host_stack_probe.txt`)
+## Removed: end-of-match stack probe and host crash handler
 
-**Off by default since 2026-10-24.** While armed it suspends/resumes the game
-thread back to back, which under Wine froze every match end for 5 s. The
-overflow it hunted was found and fixed (ClientApplyRespawnFilter guard).
-`dn_host_stack_probe.txt` / `DN_HOST_STACK_PROBE=1` arms it again; the crash
-handler that shares its output file stays on unless `dn_host_no_stack_probe.txt`.
-
-The host overflows its stack in about 40% of matches, ~3 ms after `EndMatch`
-starts ("Match over event" -> music reset -> `EXCEPTION_STACK_OVERFLOW`). No
-backtrace is logged anywhere, and the restrictions guard did not stop it, so
-the recursing function is still unknown.
-
-At match end (the local-controller restrictions RPC, which fires on the game
-thread right before every overflow) the mod arms a watcher for 5 s. The watcher
-repeatedly suspends the game thread and reads its stack pointer. Once the stack
-is 768 KB deeper than at arm time, it scans the top 512 KB for addresses inside
-the exe's code section and writes the most frequent ones (the recursion's return
-addresses, as RVAs) to **`dn_host_stackprobe.log`** beside the exe. While the
-game thread is suspended it avoids the C runtime and the heap: `wsprintfA` plus a
-raw `WriteFile`.
-
-Log: `stack probe: armed on the game thread ...` in `dn_host_loadout.log`, then,
-if the match overflows, a block in `dn_host_stackprobe.log`:
-
-    stack probe: game thread is 800 KB deeper than at match end; rip RVA 0x...; ...
-      0x2A... x 3120
-      ...
-
-## Host crash handler (diagnostic; same switch as the stack probe)
-
-The second host crash is `EXCEPTION_ACCESS_VIOLATION reading address
-0xfffffff8` mid-match, after which the engine's crash handler exits with status
-3. All 7 cases on 2026-09-28/29 were **Team Elimination** (`?game=TE`), 3-5
-minutes in. A vectored exception handler (installed at startup) writes, for an
-access violation or stack overflow whose RIP is in the exe, the fault RVA, the
-address read, the main registers and the exe return addresses on the stack to
-`dn_host_stackprobe.log`. Faults inside wer.dll (its own guarded reads) are
-skipped; it only observes and never handles. Log:
-`crash handler: installed ...` in `dn_host_loadout.log`.
+Both diagnostics were removed from the code on 2026-11-01. They had been off on
+the live hosts since 2026-10-08, when the probe preceded two host crashes. The
+probe had done its job: it caught the `ClientAddAchievement` loop (see
+"ClientApplyRespawnFilter guard"). The handler was looking for the
+`0xfffffff8` Team Elimination crash, since fixed (Predator scorer, below).
 
 **Team Elimination gets no scoring table** (changed 2026-09-29). The old guard
 skipped the table only for an EMPTY mode name; hosts now report TE as `"TE"`,
 so the table was built again and every TE match crashed. TE matches without the
 table ended cleanly, so TE is skipped by name too; its scores stay 0. Log:
 `scoring: mode "TE" is Team Elimination -- table not built ...`.
+
+RE-ENABLED 2026-10-26: TE builds its table again. TE was the only mode with no
+scoring at all. The likeliest crash cause is the ClientAddAchievement loop
+below (the guard on 0x5E50C0): every ribbon for the host's own player called the
+RPC again, forever. TDM hit it at EndMatch, TE mid-match as its ribbons came in.
+The guard was written the day after the TE skip, so it was never tested with a
+TE table. Log: `scoring: building the match table for mode "TE"`. NOT verified
+in a TE match yet; a host crash 3-5 min in would mean the cause is elsewhere.
+
+**It was elsewhere (2026-10-26).** Both TE matches after the re-enable crashed
+the same way, each at the player's FIRST capital-ship kill (CaptainKill_SameTier
+and FinalBlow scored, the fault within 1 ms). The cause is in the game: the
+scorer of the TE-only row **Predator** ("kill the whole enemy team by
+yourself", 0x3EFF60) reads the LAST entry of the game state's `m_rounds` on
+every kill with no empty check. The stripped TE game mode never added one and
+the mod only appended a round when it ended, so round 1 read entry -1, 8 bytes
+before a null pointer (`0xfffffff8`). The other readers (0x57CD40, 0x3A08C0,
+0x369BB0) check the count. The TE section now keeps the round being played as
+the open last entry (winner 0 until it ends): `te: round N entry opened in
+m_rounds`. The guard also runs with the rounds switched off. The per-round kill
+records (+8) are not written, so Predator never fires (GUESS: the stripped game
+mode added them). Smoke host: entry opened, table loaded, no exceptions. NOT
+verified in a played TE match.
 
 **Team Elimination: bots fill once, then no respawns** (changed 2026-09-29).
 TE (EYGameModeType 5 on live hosts) starts with `m_enableSpawnAI` 0; forcing it
@@ -916,8 +1259,7 @@ switches it off: destroyed bots stay destroyed. Logs: `bots: ... type 5 ...
 (Team Elimination: switched off again once filled)`, then `bots: Team
 Elimination ... m_enableSpawnAI 1 -> 0: destroyed bots no longer respawn`.
 
-**Team Elimination rounds** (on; `dn_host_no_te_rounds.txt` /
-`DN_HOST_NO_TE_ROUNDS=1` turns them off; added 2026-10-25). Rules from the
+**Team Elimination rounds** (added 2026-10-25). Rules from the
 game's own text: "Team Elimination is played in rounds. The first team to win 2
 rounds wins the match." A ship lost during a round is out until the next one;
 its captain flies a fighter (the game state's jets filter) meanwhile.
@@ -946,8 +1288,118 @@ Log, per match: `te: match ... rounds armed`, `te: round N started`,
 `te: round N -- <pc> lost its ship ... fighters until the next round`,
 `te: round N over (eliminated|time) -- team X wins it; score a-b`,
 `te: ClientPostRoundEnd(...) -> n of m players`, `te: n players put back in a
-ship`, `te: team X wins the match`. Smoke host: loads and arms. NOT verified in
-a played match.
+ship`, `te: team X wins the match`.
+
+First live match (2026-10-25, 1 player + bots, Highlands): rounds armed,
+round 1 ended by elimination (team 2), post-round and pre-round sent, the player
+was put back in a ship and round 2 started (VERIFIED in the host log). Two bugs
+found and fixed the next day:
+- `ClientNewRoundStarts` takes `(roundNumber, serverLateJoinState)` (names
+  from the live log); it was sent `(660, n)`, and late-join state 2 makes the
+  client skip its respawn step. Now `(round, 0)`.
+- The fighter rule held once: the capital loadout was refused ("not valid")
+  and the player flew a jet, but after losing the jet they respawned in the
+  capital ship. `AYPlayerController::SpawnPlayer` (0x5998A0) is now hooked on
+  TE hosts: before an eliminated player's spawn the jets filter is applied
+  again if it is gone or the active loadout is not valid under it
+  (`te: round N -- respawn of eliminated ...: filter still on|WAS CLEARED`).
+  The player controller vtable is 0x2EF6670 (not 0x2EF6678): the client RPC
+  impls are NewRoundStarts +0xF58 0x573970, PreRoundStart +0xF60 0x573CD0,
+  PostRoundEnd +0xF68 0x573B40, RespawnTeamElimination +0xF78 0x573E10.
+VERIFIED 2026-10-29 in the host logs: since the 10-26 crash fix, about 10 TE
+matches have opened round 1. In the 06:33 Space01 match, two rounds ran, the player flew fighters after losing the ship, the filter was
+re-applied once ("WAS CLEARED"), and the match ended 2-0.
+
+**Team Elimination sides, fighters, winners, ready-up, team HUD** (2026-10-29;
+switches `dn_host_no_te_spawns.txt`, `dn_host_no_te_winner_lock.txt`,
+`dn_host_no_te_hud.txt`). Rules from Grey Box's patch notes v1.1.0 (2017):
+
+- "Winning team of a round cannot change loadouts for next round";
+- "Enemy ship classes are set to unknown until you see them or a teammate calls
+  them out";
+- "Fighter Jets respawn closer to the action";
+- "Spawn locations are swapped between rounds";
+- "Players can ready-up between rounds to spawn faster".
+
+Verified in the exe and maps:
+
+- `YGameMode_TeamElimination` has `m_swapTeamsOnNewRound` and
+  `m_disableShipSelectionForWinningTeam`, and nothing reads them. Its ctor sets
+  only five empty FStrings: the "enemies remaining" voice templates, so there is
+  nothing to play. Every TE setting reads 0 on a host.
+- Every TE map's persistent level has 8 + 8 team capital starts tagged YGMF_TE
+  and 25..47 team-less YGMF_TE starts with `m_onlyFighterJets` (`+0x425`).
+- The new-round respawn the mod used (`0x590B80`) is
+  `SpawnNearActor(pc, loadout id, pc, 0)` (`0x599470`). It spawns near the
+  controller's own position, so from round 2 on there were no sides at all.
+- The player-start chooser skips every `+0x425` start, so nothing used the
+  fighter starts.
+- `ServerReadyUpPlayerForNextWave` / `ServerUnReady...` end in `ret` stubs.
+- `ClientTeamEliminationPlayersChanged` (GS NetMulticast, impl `0x390A60`) feeds
+  the HUD's team list from five parallel arrays: id, class, eliminated, spotted,
+  team. Nothing sends it.
+- Spotting is native and live. `ServerSetPawnToSpotted` sets
+  `YPlayerReplicationInfo` `m_isSpotted` (`+0x94A`).
+
+The mod now:
+
+- puts each human at a capital start of their side for each new round, with the
+  sides swapped every other round;
+- lets the chooser use only ALL/TE starts, and only the jet starts for an
+  eliminated player;
+- gives a round winner the same ship back for the next round;
+- starts the round early once every human has readied up;
+- sends the team list whenever it changes, and clears `m_isSpotted` at each
+  round start.
+
+GUESSES: the sides alternate every round; the chooser's own rating picks the jet
+start; the ready-up RPC is the one the pre-round sends (logged when it arrives);
+the winner's ship is restored on the server, not locked in the client menu; the
+spotted reset.
+
+Smoke host 2026-10-29, Skybridge (`dn_host_te_smoke.txt` starts the match with
+nobody joined):
+
+- all hooks installed;
+- 8 + 8 side starts;
+- the struct offsets read from reflection match the exe;
+- the HUD RPC was found and sent.
+
+Logs:
+
+- `te: N players put back in a ship for round R -- K at their side's TE starts
+  (sides swapped|as placed ...)`;
+- `te spawns: <controller> -> <start> (mode m, team t, jets only j)`;
+- `te: round N winners ...: K human ship(s) kept`, and `... its pick undone`;
+- `te: <pc> READY for the next round`;
+- `te: team HUD -> N player(s), E eliminated, S spotted`.
+
+Not verified in a played match.
+
+### Round banner and round-2 starts (2026-11-02)
+
+Two bugs from a live match (Highlands, 1 player + bots, won 2-0):
+
+- **"Draw" after a won round.** `ClientPostRoundEnd` (0x573B40) reads the
+  client's copy of the last `m_rounds` entry: winner 1 or 2 gives victory or
+  defeat, anything else gives "Draw". The RPC went out in the same tick as the
+  winner was written, so it beat the game state's replication (theory). The
+  RPC, and for the deciding round the match end, now follow one tick later.
+  Log: `te: round N result sent (m_rounds last entry: round N, winner W)`.
+- **Random starts from round 2.** Every round-2 spawn (each refilled bot, and
+  the human's respawn ~1.6 s after the round started) found all of its side's
+  TE starts "blocked" (0x5BBAE0: `m_inUseByPlayer` +0x440 set, or a ship
+  within `m_radiusOfBlockByPawn` +0x41C, 1000 on Highlands). The unfiltered
+  fallback then dropped it anywhere on the map. Now the mod picks the TE start
+  of the spawning team (game mode +0x748 for bots, controller +0xC30 for
+  players) farthest from every ship. Log: `te spawns: ... the game's chooser
+  found all N of the team's starts blocked (I in use, S with a ship within the
+  block radius); the mod picked ...`. The I/S counts will say which check
+  blocks them.
+
+Smoke 2026-11-02, Highlands: the pick returns each team's own capital start
+(8 candidates per team). A smoke match never leaves orbit, so the smoke turns
+the TE starts on itself. Neither fix is verified in a played match yet.
 
 ## ClientApplyRespawnFilter guard (not switchable) -- THE end-of-match overflow
 
@@ -962,7 +1414,7 @@ loop at match end. The guard drops only a nested call on the same thread, so
 remote players' RPCs are unchanged. Log: `respawn filter: dropped a nested
 ClientApplyRespawnFilter ...`.
 
-## Personal stats page (on; `dn_host_empty_eom_stats.txt` sends the old empty list)
+## Personal stats page
 
 `ClientSetTopPlayerMatchStats` used to go out empty, so the end-of-match
 "Player Stats" page had no rows. The client makes one row per array entry (no
@@ -982,8 +1434,7 @@ transition, for exactly the reported ship ids: replication only notices the
 change on the actor's next net update. After writing, the mod now calls the
 engine's own `FlushNetDormancy` (body `0x171C000`) and `ForceNetUpdate`
 (virtual at vtable `+0x580`, from its exec thunk `0x1E70010`) on the PRI.
-Log: `eom rewards: ... written ...; PRI pushed 1`. `dn_host_no_eom_push.txt`
-(or `DN_HOST_NO_EOM_PUSH=1`) turns the push off.
+Log: `eom rewards: ... written ...; PRI pushed 1`.
 
 **PvE episodes: the rewards rep** (2026-10-24). After a Horde/Escort match the
 client's end-of-match graph waits in `SetupUIWidgets` until
@@ -1011,7 +1462,7 @@ end-of-match screen had no Rewards tab (MVP / Stats / Scoreboard only, no
 replicates through the PRI's channel, so pushing the PRI covers it. Not
 verified live yet that this brings the tab back.
 
-## Kill detail for daily contracts (on; `dn_host_no_kill_detail.txt` turns it off)
+## Kill detail for daily contracts
 
 mmogbrain counts the daily contracts (`mmogbrain/daily_contracts.go`), and many
 of them count only some kills: "Destroy Enemy Corvettes" (the destroyed ship's
@@ -1027,9 +1478,7 @@ servers report per-kill detail").
 Expected log: none per kill; the `battle result` line in mmogbrain's log shows
 the contract progress ("contracts: progress").
 
-## Ribbons announced in the match (on, added 2026-10-15)
-
-Switch off with `dn_host_no_live_ribbons.txt` / `DN_HOST_NO_LIVE_RIBBONS=1`.
+## Ribbons announced in the match (added 2026-10-15)
 
 No ribbon ever showed during a match: the host's reward path (`0x426DC0`) only
 builds type-1 (event) achievements (`0x5A9D30` is always called with 1) and
@@ -1052,7 +1501,7 @@ Expected log: `ribbons: N ribbon rules loaded for mode "TDM"` per match and
 NOT verified live: whether the client shows the ribbon (popup / end-of-match
 list) from this RPC.
 
-## Ribbon popup in the match (on; `dn_host_no_ribbon_popup.txt` turns it off; added 2026-10-16)
+## Ribbon popup in the match (added 2026-10-16)
 
 `ClientAddAchievement` (above) only files a ribbon into the client's scoring
 list; the client's handler for it is the same `0x4171E0` and calls no UI. The
@@ -1074,9 +1523,7 @@ mmogbrain pays them.
 Log: `ribbons: event N -> ribbon popup (ClientEventResult m_ribbonAchieved,
 ribbon score S)`. Not verified live yet.
 
-## MVP and Man Of The Day ribbons (on, added 2026-10-15)
-
-Switch off with `dn_host_no_eom_ribbons.txt` / `DN_HOST_NO_EOM_RIBBONS=1`.
+## MVP and Man Of The Day ribbons (added 2026-10-15)
 
 Both are end-of-match scoring events (EYScoringEventID ManOfTheDay 41, MVP 42)
 that mmogbrain keeps out of the host's scoring table, because end-of-match
@@ -1096,7 +1543,7 @@ Expected log: `ribbons: MVP -> <pid>` and `ribbons: Man Of The Day -> ...`; in
 mmogbrain's `battle result` line, `event_counts` shows MVP / ManOfTheDay and
 `ribbons` the earned ribbon. NOT verified live.
 
-## Statistics: score, healing, time per ship class (on, added 2026-10-15)
+## Statistics: score, healing, time per ship class (added 2026-10-15)
 
 The Statistics screen (`YA_GetPlayerStatistics`) shows ScoreSum, HealPoints and
 seconds per ship type, which nothing reported. The match result now also sends:
@@ -1277,7 +1724,57 @@ CommandsTick sub-tick and each command runs inside a timed zone
 the gap, else `after:<cmd>` for a command in the 3 s before, else `engine`
 (GC, streaming, net). The admin Stutters tab totals them by suspect.
 
-## Turbo TDM modifiers (on, TurboTDM hosts only; `dn_host_no_game_modifiers.txt` turns it off; added 2026-10-16)
+## Fair-play checks: ship speed and damage counters (on; added 2026-11-05)
+
+Asked for after a player was called a hacker, and because the damage figures
+themselves might be wrong. The checks only measure and report; nothing acts on
+a player.
+
+- **Speed.** The host simulates every ship from its inputs (see "Player ship
+  physics"), so its positions are what the match saw. Once a second the
+  game-mode timer samples every human's ship (PlayerArray -> controller
+  `+0x3C8`) and every bot's ship (the combat scene manager's NPC list, as the
+  NPC AI start tick reads it): distance moved over the time between samples.
+  A second faster than 3000 units/s is a **jump** (respawn, orbit teleport, a
+  warp ability), counted apart. The **sustained** speed is the lowest of three
+  samples in a row, so one fast second never counts. Ships have no top-speed
+  field (`UYVehicleMovementComp` moves them by forces), so the yardstick is the
+  bots of the same EYShipClass in the same match, reported beside the human.
+  For scale, the Conquest speed log showed AI ships averaging 20-500 units/s
+  over 30 s. **Flag changed 2026-11-09**: the first rules (sustained above
+  1.5x the bots', or above 2000 units/s) flagged 267 of ~830 results in four
+  days -- humans legitimately sustain up to 2999 units/s in classes whose bots
+  never pass 1410, so the bots are no yardstick for a human with mobility
+  abilities. The flag is now the jump count: more than 120 seconds faster
+  than 3000 units/s in one match (GUESS threshold; legitimate matches showed
+  0-69, median 0). The speeds are still reported.
+- **Damage.** `YPawn::TakeDamage` (`0x59BAF0`) sums, per human, the damage the
+  player dealt (instigator = the player's controller) and the damage the
+  player's ship received, asked and dealt. At the match result these are set
+  against the player state's own counters: dealt with weapons `+0x908` plus
+  abilities `+0x90C` (what `damage=` reports), received `+0x910`, raw received
+  `+0x918` (SDK dump). Dealt is flagged (GUESS) when the two disagree by more
+  than 0.8-1.25x once either passes 10000. First live match (2026-11-05,
+  two players): dealt matched to within 2 of ~490000 / ~375000, so the
+  reported damage is right. Received is not comparable --
+  `m_totalDamageReceived` was 0.76x / 0.65x of the TakeDamage sum and
+  `m_rawDamageReceivedTotal` 1.9x / 2.2x -- so it is only reported, with
+  `m_totalDamageReceivedOnShield` (`+0x920`) logged to test the THEORY that
+  shield hits are what `m_totalDamageReceived` leaves out.
+
+Reported with the match result as `chk_spd=class.sustained.fastest.bot_sustained.bot_samples,...`,
+`chk_jumps`, `chk_dmg_measured`, `chk_dmg_hits`, `chk_recv`, `chk_recv_raw`,
+`chk_recv_shield`, `chk_recv_measured`, `chk_recv_hits` and `chk_flags`
+(`speed.`, `dealt.`). mmogbrain stores them
+per match in `battle_result_stats` (`check_...`) and warns
+`fair play: match result flagged` (`mmogbrain/fair_play_checks.go`).
+
+Expected log, once per match: `fair play: speed check running for game mode
+...`; per player at the match result: `fair play: <pid> speed [...] jumps N
+...; damage dealt: reported R, measured M ...; received: ...`, with
+`-- FLAG ...` when a check trips.
+
+## Turbo TDM modifiers (TurboTDM hosts only, added 2026-10-16)
 
 Turbo TDM's only difference from TDM is three feats on every ship, from
 `DN_GameModifiers_DT` row `YGMT_TURBO_TDM`: `ModifierSpeed` (+600%
@@ -1296,10 +1793,104 @@ Logs: `turbo modifiers: AddFeat(ModifierSpeed) on … -> added` (first 16
 pawns, and every failure). VERIFIED live 2026-10-16 (Gorge): all three feats
 added to the player's ship and every bot class, and the operator reported the
 match "faster and smooth, no stutter" -- the client moves with the replicated
-speed feat, no position corrections. `dn_host_no_game_modifiers.txt` turns it
-off.
+speed feat, no position corrections.
 
-## Havoc (on, Havoc hosts only; `dn_host_no_havoc_director.txt` turns it off; added 2026-10-19)
+## Escalation: fighters first, ships by score (Escalation hosts only, added 2026-11-04)
+
+Our own mode, not an original one: a Team Deathmatch where everyone starts in a
+respawn fighter and unlocks bigger ships with their match score (PRI `m_score`;
+a TDM kill is worth 35-95, an assist 35):
+
+| Score | Level | May fly |
+| --- | --- | --- |
+| 0 | 0 | fighters (the four respawn jets) |
+| 50 | 1 | light ships |
+| 150 | 2 | medium ships |
+| 300 | 3 | heavy ships |
+| 500 | 4 | the dreadnoughts (all three sizes) |
+
+A destroyed ship drops the player two levels below that ship's level
+(dreadnought -> medium, heavy -> light, medium or light -> fighter; never above
+the player's own level), and the points count on from that level's threshold.
+A destroyed fighter keeps its points. This is from the TDM kill hook
+(`0x375F30`, victim class at pawn `+0x940`: 1-15 is a ship, 16+ a respawn jet).
+Until 2026-11-04 evening the dreadnoughts shared level 3 and any lost ship meant
+a fighter again.
+
+A player whose fleet has nothing at their level may fly their smallest ships
+once out of the fighter. Bots fly their usual ships.
+
+The host runs `?game=TDM` with `-GameMode=Escalation`; mmogbrain's
+`DN_ESCALATION_QUEUE` names the client queue whose matches run it (e.g. `BC`:
+the Proving Grounds button queues BC, not TM), on the TDM maps, so the clients
+and the scoring table see a TDM. It ran on Proving Grounds (`BC`) from 2026-11-04 to
+2026-11-06; since then no queue runs it (operator: Proving Grounds is the plain
+bootcamp again). Everything is the game's own machinery:
+
+- Fighters: `VH_LoadoutFilter_Jets_DA`, loaded with `StaticLoadObject`
+  (`0xD78110`; TDM's game state has no fighter filter). Its loadouts are made per
+  loadout manager by `LoadLoadoutFilterLoadouts` (`0x34F4F0`), then
+  `SetLoadoutsFilter` (`0x35B090`) adds and activates them. Applied as soon as
+  the player is seen (so the jets load before the first spawn), and checked at
+  every spawn: `AYGameMode::SpawnDefaultPawn` (`0x382530`, which both spawn
+  paths call -- the first spawn from orbit does not pass through
+  `AYPlayerController::SpawnPlayer` `0x5998A0`, live 2026-11-04) spawns the
+  loadout the player's level allows; if that does not spawn, the game's own
+  choice does.
+- Ship sizes: the manager's validity gate (`0x33C680`) checks a loadout's
+  EYShipClass (`+0xD8`) against the filter's per-class bytes; past the fighter
+  the filter is cleared and the hook on that gate refuses ships above the
+  player's level. The ship screen still draws every fleet ship; a refused pick
+  keeps the ship the player had, and a spawn with a locked ship active takes the
+  biggest allowed one.
+- 50 points in a fighter: `ReplaceShipWithActiveLoadoutForNewRound` (`0x590B80`)
+  swaps it for a ship at once. Later levels apply at the next respawn.
+
+Logs: `escalation: ON`, `escalation: jets filter …`, `… joins as a fighter`,
+`… a fighter -- filter applied, 4 jet loadout(s)`, `… spawns at level L -- game
+chose … spawning …`, `… score N -> level L`,
+`… fighter … replaced -> …`, `… level L (…): ship … -> …`, `… lost its ship
+(class C, level S) at level L -> level T (…), points count from N`,
+`… lost a fighter … keeps level L`.
+Host log 2026-11-04 17:44 (Gorge): jet at the first spawn, score 95 -> the jet
+replaced by the Scout Light, 165 and 365 unlocked medium and heavy, a medium
+picked later spawned, the match ended and reported normally. The reset on a
+destroyed ship (the fighter reset, and now the two-level drop and the
+dreadnought level) is not verified live.
+
+## Ceres Awakens: buffs end with their collector (on, PodTDM hosts only; `dn_host_no_ceres_buff_end.txt` turns it off; added 2026-10-29)
+
+Grey Box's Ceres Awakens posts (2017 and 2020): "A pod's effect will expire
+after 30 seconds--or when the captain who collected it is destroyed." Only the
+30 s half ran. The pod Blueprint (`AlliedBuffPod_Parent_Pickup_BP`) records
+`PickedUpPawn` / `PickedUpTeam`, and for every pawn of that team calls
+`RemoveFeat`, then 0.2 s later `AddFeat` with its `FeatToActivate` (`BuffPod_*`,
+`D(30)` in `DN_Feats_BuffPod_OTS_DT`). Nothing watches the collector.
+
+The mod hooks the `AddFeat` exec thunk (`0x73EDF0`). A Blueprint call hands the
+caller's frame to the thunk, so `Stack->Object` (`+0x18`) is the pod. For each
+buff-pod feat it remembers the pod's collector per team. When that ship is
+killed (`HookTdmKilled`), the feat is removed from every ship of the team
+(`RemoveFeat` body `0x359770`) unless a later cache of the same kind refreshed it.
+Log: `ceres: pod fields PickedUpPawn +0x.. PickedUpTeam +0x.. FeatToActivate
++0x..` (once), `ceres: BuffPod_X for team N, collector ...` per pickup, and
+`ceres: collector ... destroyed -- BuffPod_X removed from N ship(s) of team N`.
+
+Not verified live. A headless host cannot test it, because nobody picks a
+cache up and no bots spawn without a player, even with the teams filled by
+hand (smoke host 2026-10-29: 0 ships after the fill). The smoke host shows only
+that the hooks install on a PodTDM host.
+
+Checked, no change (2026-10-29): 2 caches every 30 s (6 of 6 live matches;
+the shipped map's `PodsToSpawn` 2, the 2020 notes said 3 -- the cook is
+later); 7 cache types including rapid fire; 30 s buffs; bots never pick up
+(the overlap check takes only `YPlayerController` ships); the pickup score
+goes to the collector alone (`PickedUpScoringEventForFullTeam` off on every
+pod); TDM rules otherwise (25 kills, 20 min). The host's `Failed to find
+object 'Class None.PodTDM'` warning is harmless: it still runs
+`GameMode_PodTDM_BP_C`.
+
+## Havoc (Havoc hosts only, added 2026-10-19)
 
 Havoc is the wave-defence mode (`GameMode_Havoc_BP`, a Horde subclass,
 `YGMT_HAVOC`) on `HVC_Map1` / `HVC_Map2`. The client's mode list
@@ -1336,8 +1927,7 @@ What the mod does, all from the game-mode timer (1 s) and four hooks:
   which only logs) is paid with the game's `DeductXP` `0x3F34F0` and the boost's
   feat goes on the ship with `AddFeat`, again on every respawned ship (the
   feats-component hook is shared with Turbo TDM). GUESS: the selection rule.
-- **Respawn ship switch** (`dn_host_no_havoc_respawn_gate.txt` turns only this
-  off). Havoc clears the loadout filter, so `0x33C680` rejects every Havoc ship
+- **Respawn ship switch**. Havoc clears the loadout filter, so `0x33C680` rejects every Havoc ship
   on respawn; the gate answers TRUE for exactly the loadout being activated.
   NOT verified in PR #80 either.
 
@@ -1368,6 +1958,11 @@ Stage 2 (2026-10-19), from GameState_Havoc_BP / PVE_HordeManager_BP bytecode
   `ClientUpdateActiveWaveModifier`, feats on the affected side's ships for the
   wave (`AddFeat` / `RemoveFeat` `0x359770`). **Permanent enemy modifiers**
   (`DN_HavocPermanentEnemyModifiers_DT`, from wave 3) on every enemy ship.
+  Since 2026-10-29 wave 1 has none. PS4 patch 4 notes: modifiers should "begin
+  [at] the intended Wave 2". The rows' `m_minWave` 1 with this director's
+  1-based waves put two on wave 1 (live 2026-10-22). GUESS: the original
+  picked them as the previous wave ended. Log: `havoc: wave 1 -- no wave
+  modifiers (they begin at wave 2)`.
 - **Game over**: no connected player with a living ship for 3 s during a wave
   (GUESS), or the BP's
   PlayersWin / PlayersLose. The director enters GameOver, reports each run to
@@ -1384,8 +1979,7 @@ wave 3, game over and EndMatch without a fault; the host then loaded
 
 Stage 3 (2026-10-19):
 
-- **Ship tier upgrades** (`dn_host_no_havoc_ship_upgrades.txt` turns them
-  off). On a wave in the loadout rows' `m_waveAppearances` (3, 6, 12) the
+- **Ship tier upgrades**. On a wave in the loadout rows' `m_waveAppearances` (3, 6, 12) the
   client's PrepareUpgradesForUI (`0x37B2D0`) reads the offered names as
   `DN_HavocLoadouts_DT` rows, and their cost is left 0 (free). The director
   offers one ship per category from the rows of that wave, the player's own
@@ -1403,6 +1997,37 @@ Stage 3 (2026-10-19):
   eliminated: the hooked gate refuses them until the wave ends, then the
   director calls SpawnPlayer for each held respawn. With it, the game-over
   rule (no living player ship for 3 s) is the real one for groups too.
+- **Fighters while eliminated** (2026-10-29; `dn_host_no_havoc_jets.txt`
+  goes back to holding the respawn). An eliminated player now flies a
+  fighter until the wave ends, instead of waiting dead. Evidence:
+  - GameState_Havoc_BP's `m_respawnFighterLoadoutFilter` is
+    `VH_LoadoutFilter_Jets_DA`.
+  - Both maps' `PVE_HordeManager_BP` set `m_maxPlayerTeamRespawns` 0 for
+    every difficulty.
+  - The game state's own rule (vtable `+0x798`, `0x378670`, reached only from
+    ReadyForJoining): pool 0 during a match gives the jets filter (`+0x1E50`),
+    otherwise the Havoc filter (`+0x2010`).
+  - No exe code reads `m_canPlayersRespawnAsCapitalShipsAfterWave` or
+    `m_refillPlayerTeamRespawnsAfterWave`.
+
+  What the mod does:
+  - When the capital ship is lost: the jets filter is set (SetLoadoutsFilter
+    `0x35B090`), and again at each respawn in the spawn gate.
+  - At the wave's end: the Havoc filter and the saved capital loadout come
+    back, and `0x590B80` replaces the fighter (SpawnPlayer if the fighter is
+    gone too).
+  - Game over and the elimination tracking count capital ships only
+    (EYShipClass 1..15).
+
+  GUESS: the capital ship returns at every wave end. Logs:
+  - `havoc: fighters while eliminated ON -- jets filter VH_LoadoutFilter_Jets_DA
+    (+0x1E50), Havoc filter VH_LoadoutFilter_Havoc_DA (+0x2010)` (smoke host:
+    verified)
+  - `havoc: ... eliminated -- capital ship lost during the wave: fighters
+    until it ends`
+  - `havoc: ... back in a capital ship -- fighter replaced`
+
+  Not verified live: a headless host has no player ship to lose.
 
 - **Team HUD** (stage 4): `ClientHavocPlayersChanged` (one
   YHavocHUDTeamInfo of parallel arrays; layout read by reflection on the
@@ -1459,6 +2084,28 @@ this tree with the readied PlayerIds, harmless either way. The PRI "last wave"
 kill/death/assist/XP getters are likewise not called by any widget. (An
 earlier note here put `ClientUpdateRewards` in this group. That was wrong: its
 reader is the getter `0x36E940`, which an offset search could not find.)
+
+## Network quality per player (added 2026-11-03; `dn_host_no_net_stats.txt` turns it off)
+
+Once a minute, one line per connected player in the host log:
+
+```text
+net: <pid> ping 62 ms avg / 140 ms worst (PlayerState 60 ms) | lost in 3 of 1800 (0.2%), out 0 of 1790 (0.0%), worst second 2 | 14 / 38 KB/s in / out | 60 s
+```
+
+Added after a report of lag late in an Onslaught match, where the host and
+the client both held ~60 fps and nothing in the logs measured the network.
+
+`UNetConnection::Tick` (0x1A71830, the UE 4.13 code) closes a stat period
+(~1 s) by computing `AvgLag` (+0x350, round trip in seconds) and the
+per-second byte rates (+0x394/+0x398), then zeroes `InPackets` (+0x38C),
+`OutPackets` (+0x390), `InPacketsLost` (+0x3A4) and `OutPacketsLost`
+(+0x3A8). The hook reads the counters just before the call and keeps them
+when a period ended inside it, so each minute sums ~60 complete periods.
+"PlayerState" is the replicated `APlayerState::Ping` (reflection, ms / 4) as
+a cross-check of `AvgLag`. Offsets are from the disassembly; the smoke host
+proved only that the hook installs, since no connection exists without a
+player.
 
 ## PvE season episodes: no multiplayer bot fill (not switchable)
 
@@ -1528,3 +2175,169 @@ seeing an outermost call again, silently. Both counters are meant to stay at 0.
 The data this produces is what the dashboard's Battle viewer draws -- see
 **Battle viewer** in the top-level README; the terrain grid and the projectile
 points both come from here.
+## Team size from the admin dashboard: bot fill (`?DNTeamSize=`, added 2026-11-07)
+
+A team size set per mode on mmogbrain's admin dashboard (Game modes tab) goes
+to the host as `?DNTeamSize=<n>` on the map URL (dn-dedicated, from the
+match request's `team_size`), with `?MaxPlayers=<2n or n>` for the engine's
+session limit. In modes with bots (`m_enableSpawnAI`) the mod then:
+
+- replaces the host's own team size (`gm+0x97C`, copied into the bot targets
+  by the bot setup `0x3678F0`) with `n`;
+- once a second keeps **both** sides at `n - humans on that side`
+  (`SetTeamSizeAI 0x381550`), also a side without humans and also after a
+  side's bot target fell to 0, so bots come back when players leave.
+
+Without `DNTeamSize` nothing changes: the host's size, and bots trimmed only
+on sides with humans. Log lines: `team size: DNTeamSize=<n> on the command
+line`, `team size: host <old> -> <n> per side`, `bot balance: ...`.
+
+**Custom rooms: bots per team (`?DNTeamAI=<t1><t2>`, added 2026-11-18).** A
+custom room's "Team 1/2 Fill With AI" goes to the host as two digits ("10" =
+team 1 filled with bots, team 2 not), always with `DNTeamSize` (the room's
+team size). A side whose digit is 0 is kept at 0 bots by the same
+once-a-second balance (`SetTeamSizeAI` trims the bots the game's own fill
+spawned). Absent or malformed: both sides get bots, as before. Log line:
+`team ai: DNTeamAI on the command line -> team 1 bots yes|no, team 2 bots
+yes|no`; then `bot balance: ... team <n> bots <x> -> 0`. Not verified live.
+
+The per-player arrays (DNPIDs, ships flown, team/name sync, fair-play checks,
+end-of-match transitions) hold 128 players.
+
+**Bot list (verified in the exe, 2026-11-07).** The fill (`0x381FA0`) gives
+each entry of the mode's bot list (`m_npcPlayers`, `TArray<FYTrainingMatchAI>`
+at `gm+0x968`, 0x38 bytes, team at +8) at most one bot; a side never has more
+bots than its entries. Highlands TDM has 24 a side, so the first 40-a-side match
+(2026-11-07 15:07) stopped there. With `DNTeamSize` the mod now extends the list
+before the pre-match fill with copies of the side's own entries (each with its
+own copy of `m_npcSpawnIDs`; the slot array `gm+0x9A0` grows by itself,
+`0x3671C0`), and raises `m_maxSpawnsPerClassInATeam` (`gm+0x988`, 2 in the TDM
+data; where the game reads it is not traced) to the team size. Log lines:
+`bot list: extended for team size 40 -- T1 24 -> 40 ...`, `bot census: list T1
+.. T2 ..; alive T1 .. T2 ..; targets ...` (when the numbers change, at most
+every 30 s). Smoke-tested on a TDM host (entries 40/40, no crash); live from
+2026-11-07 15:34.
+
+**Per fleet type (2026-11-07 16:1x).** In the first played match the list of
+40 a side came out at 13 a side, 13 bots each: before filling, the game keeps
+only the entries of the match's fleet type (`m_aiFleetType`, +0x20), and the
+Highlands TDM list has 8 entries per side and fleet type (Recruit, Veteran,
+Legendary -- the 8 bots a side of a normal match). The extension now grows
+each side's entries of each fleet type to the team size (smoke host, team size
+20: every group 8 -> 20, 48 -> 120 entries). UNTESTED in a played match: the
+bots alive after the fill, copies sharing spawn points, host load.
+
+## Balancing from the admin dashboard (`/battle/tune`, added 2026-11-07)
+
+The host never logs in, so it never gets the tune reply. Its tune data comes
+from `YTuneManager::LoadBackupDataTablesFromAssets` (`0x3C83D0`): at map load
+each cooked table is turned into JSON with `UDataTable::GetTableAsJSON`
+(`0x18F69C0`) and that JSON is parsed into the tune slots the client's reply
+fills (verified in the decompile). The mod hooks `GetTableAsJSON`: for
+`DN_Weapons_OTS_DT`, `DN_Projectile_OTS_DT` and `DN_Officers_OTS_DT` it asks
+mmogbrain once (`GET /battle/tune`, loopback) for the live balancing version
+(the dashboard's Balancing tab) and writes each value into the JSON -- row by
+its `"Name"`, field by key -- before the game parses it. `version none`
+(nothing published, or switched off on the dashboard) keeps the game's values.
+
+Log lines: `tune: balancing version 1.0.N from mmogbrain, X change(s)`,
+`tune: patching <table> (<package>)`, `tune: <table> -- balancing version
+1.0.N: a of b value(s) applied; not found: row.field`. Two cooked tables are
+named `DN_Projectile_OTS_DT` (`Projectiles/`, the one the editor's data comes
+from, and `Abilities/`); a change is reported "not found" in the one that
+lacks its row.
+
+Smoke-tested with a stand-in `/battle/tune` (`DN_MMOG_HTTP`): values applied,
+the game parsed the patched JSON (no "Problem parsing" line), match
+InProgress. UNTESTED in a played match: damage actually changing.
+
+## Flagship when a player picks no ship (added 2026-11-08)
+
+The game's spawn-loadout lookup `0x370970` (`.pdata` `0x370970-0x370A1D`;
+callers `0x3827D0`, `0x382870`, the `SpawnDefaultPawn` paths) falls back to the
+player's flagship when no ship was picked: flagship id from the fleet object
+`*(PC+0x958)`, looked up in its fleet ship list, activated with
+`ActivateLoadout` (`0x336C90`). On a battle server that list is empty (the
+player never logs in there), so the drop failed with `SpawnDefaultPawn: Active
+Loadout not found` and the player stayed in orbit on a black screen. The mod
+hooks the lookup: when the game answers nothing for a player controller with a
+`DNPID`, it asks `GET /battle/loadout?pid=&flagship=1&match=<-MatchID>` for the
+flagship of the match's fleet (`matches.fleet_type`), registers it like a picked
+ship, activates it and returns it. Log lines: `flagship: <pid> picked no ship ->
+flagship <id> activated`, or why not.
+
+## Slots of players who left (added 2026-11-09)
+
+Every per-player table in the mod is keyed by a controller or player-state
+pointer (names/teams, remembered DNPIDs, scoring event counts, kill detail,
+seconds per class, fair-play figures, Havoc boosts), and until now a slot was
+cleared only when the player's match result was taken. A player who left
+mid-match kept his slot, and the engine reuses freed actor memory, so a
+controller or player state created later at the same address would have
+inherited it: the leaver's event counts and kills (XP, ribbons and contract
+kills paid to the wrong player), his class time and fair-play figures, and a
+controller marked "named"/team-synced although the new player was neither.
+Found by reading the code (code audit), not observed in a log. `PruneDeparted`
+runs once a second from the players tick and clears every slot whose owner is
+no longer in the GameState's PlayerArray; the result-time `Take*` calls are
+unaffected (a player at his end of match is still in the array).
+
+Log: `left: controller … is no longer in the match -- its name/team slot
+cleared` and `left: player state … -- N scoring event(s) dropped`.
+
+## The match fleet on the client: `ClientSetActiveFleetId` (added 2026-11-11)
+
+A client shows and spawns the ships of its *active* fleet. The original battle
+server told it which fleet that is for the match:
+`AYPlayerControllerBase::OnFleetInitializationComplete` (`.pdata`
+`0x5BCDC0-0x5BCE4E`, authority only) sends the client RPC
+`ClientSetActiveFleetId(FName)` (sender `0x5E5B40-0x5E5B7D`, FName global
+`0x3E102C0`) with the active fleet of the server's fleet manager. This host's
+fleet managers never initialise for a remote player (it performs no login), so
+nothing was sent and every client fielded whatever fleet was selected in its
+hangar. Seen live: a squad member without the squad's fleet type played a
+Veteran match on Recruit ships (rewards written for an empty fleet), and a solo
+player who had another fleet selected picked a tier III ship in a Recruit match
+(mmogbrain's first 403, 2026-11-11).
+
+Now `GET /battle/player?pid=&match=<-MatchID>` also answers `fleet=<id>`: the
+id the client was sent (`YA_PlayerFleets` `FID`) for its fleet of the match's
+fleet type (`matches.fleet_type`). The players tick sends the RPC with
+`FName(<that text>, FNAME_Add)`, which is how the client keys its fleets
+(`0x2A1D450`). mmogbrain's queue no longer lets a player in whose client has no
+such fleet (`invalid_fleet`, `empty_fleet`, and `invalid_fleet_type` for a
+squad), so a missing `fleet=` line should not happen for a queued player; the
+mod then sends nothing and says so.
+
+Sent three times per player (at join, +5 s, +20 s). The client's body
+(`0x5B0200-0x5B0224`) does nothing while the controller has no fleet manager
+(`PC+0x958`), and the client creates that in `InitDataManager`
+(`0x5BA4D0-0x5BA5CE`) only after its PlayerState has replicated, on another
+actor channel than the RPC. The store (`0x35AAD0`) is a plain write, so a
+repeat is harmless.
+
+With the match fleet active on the client, a pick outside it is what the
+original refused too (`SetActiveLoadout` `0x593980`: "Loadout [%s] is not
+valid. Loadout will not be set as active"); here that is mmogbrain's 403 (see
+"The player's own fit").
+
+Log lines:
+
+```text
+[dn-host-loadout] fleet: controller <pc> (pid <pid>) fields fleet <32 hex> in this match
+[dn-host-loadout] fleet: ClientSetActiveFleetId(<32 hex>) sent to controller <pc>, send 1/3
+[dn-host-loadout] fleet: mmogbrain named no match fleet for controller <pc> (pid <pid>); ClientSetActiveFleetId not sent
+```
+
+Checked on a smoke host (2026-11-11, temporary diagnostic, not in the
+source): the FName global resolves on a player controller to a UFunction of
+that name with flags `0x1020CC0` (`FUNC_Net | FUNC_NetReliable |
+FUNC_NetClient | FUNC_Native | FUNC_Event`), so the lookup cannot fail for a
+joining player and the call is a reliable client RPC.
+
+NOT verified live: that the ship selection follows the RPC. The native readers
+take the active fleet on demand (`GetActiveFleetId` `0x345420`, callers
+`0x4EB990`, `0x41E2A0`, `0x370970`, ...), but the selection widget is a
+Blueprint. The test: with the Veteran fleet selected in the hangar, join a
+squad whose leader queues Recruit; the ship selection must show the Recruit
+ships.

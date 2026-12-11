@@ -17,6 +17,10 @@
 #   dn logs mmog --last 40      tail a log (bounded)
 #   dn logs client --grep crash --last 30
 #   dn logs mmog --since 18:26 --grep YA_Tune
+#   dn logs mod --mark          remember the log's end; --new reads only past it
+#   dn logs mod --new --grep 'wave|died'
+#   dn logs mod --wait 'TERRITORY HELD|ACCESS_VIOLATION' [--timeout 300]
+#                               block until a NEW line matches (exit 124 on timeout)
 #   dn grep crash               grep every service log, deduped + counted
 #   dn build [module]           per-module go build/test/vet
 #   dn deploy [svc...]          build services into run/ + source stamp
@@ -40,6 +44,10 @@
 #   dn dis START [END|+N]       objdump -M intel of exe RVAs, compact (default +0x80)
 #   dn boss list | get ID | set ID key=json... | clone PID LOADOUT [SLOT] [key=json...]
 #                               admin boss API; the key stays in run/secrets.env
+#   dn pak RX [OUTDIR]          list pak entries matching RX, or extract them (tools/pakx.py)
+#   dn fn NAME [--file F]       print whole function(s) named NAME with line numbers
+#                               (default file: the 20k-line host cpp; no sed -n ranges)
+#   dn fn --list [RX] [--file F]  outline: top-level definitions + line numbers
 #
 # Traps encoded below (see the dreadnought-stack skill):
 #   * mmogbrain's per-request trail is in the REPO-ROOT mmogbrain.log, NOT run/.
@@ -121,38 +129,59 @@ cmd_status() {
 }
 
 cmd_logs() {
-  local target="" last=40 grep="" since=""
+  local target="" last=40 grep="" since="" mark=0 new=0 wait="" timeout=300
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --list|-l) list_logs; return 0 ;;
       --last|-n) last="$2"; shift 2 ;;
       --grep|-g) grep="$2"; shift 2 ;;
       --since|-s) since="$2"; shift 2 ;;
+      --mark) mark=1; shift ;;
+      --new) new=1; shift ;;
+      --wait|-w) wait="$2"; shift 2 ;;
+      --timeout|-t) timeout="$2"; shift 2 ;;
       *) target="$1"; shift ;;
     esac
   done
-  [[ -n "$target" ]] || die "usage: dn logs <target> [--last N] [--grep P] [--since T]   (--list for targets)"
+  [[ -n "$target" ]] || die "usage: dn logs <target> [--last N] [--grep P] [--since T] [--mark|--new] [--wait RX [--timeout S]]   (--list for targets)"
 
   local p; p="$(logpath "$target")" || die "unknown target '$target' (try: dn logs --list)"
+  local mf="$RUN/.marks/$target"
+  if [[ $mark -eq 1 ]]; then
+    mkdir -p "$RUN/.marks"; stat -c %s "$p" 2>/dev/null > "$mf" || echo 0 > "$mf"
+    echo "  marked $target at $(cat "$mf") bytes"; return 0
+  fi
+  if [[ -n "$wait" ]]; then
+    # follow by name (-F) so a rotated/recreated log is still seen
+    local hit; hit="$(timeout "$timeout" bash -c 'tail -n0 -F "$1" 2>/dev/null | grep -a -m1 -E -- "$2"' _ "$p" "$wait")"
+    if [[ -n "$hit" ]]; then echo "  ${hit:0:300}"; return 0; fi
+    echo "  -- no match for '$wait' within ${timeout}s"; return 124
+  fi
   [[ -e "$p" ]] || die "no such log: $p"
 
   # Build the pipeline; --since is a plain substring match so it works whether
-  # or not the log has a parseable timestamp format.
-  local n=0
-  if [[ -n "$since" ]]; then n=$((n+1)); fi
+  # or not the log has a parseable timestamp format. -a: the host log carries
+  # binary bytes, and plain grep then prints only "binary file matches".
+  local off=0
+  if [[ $new -eq 1 ]]; then
+    off="$(cat "$mf" 2>/dev/null || echo 0)"
+    [[ "$off" -le "$(stat -c %s "$p")" ]] || off=0   # log was truncated since the mark
+  fi
   {
-    if [[ -n "$since" || -n "$grep" ]]; then
+    if [[ $new -eq 1 ]]; then
+      tail -c +"$((off+1))" "$p" 2>/dev/null | tail -c 2000000
+    elif [[ -n "$since" || -n "$grep" ]]; then
       # read the tail of the file, then filter (never scan 72 MB line by line)
       tail -c 2000000 "$p" 2>/dev/null
     else
       tail -n "$last" "$p"
     fi
   } | {
-    if [[ -n "$since" ]]; then grep -F -- "$since" || true; else cat; fi
+    if [[ -n "$since" ]]; then grep -a -F -- "$since" || true; else cat; fi
   } | {
-    if [[ -n "$grep" ]]; then grep -E -- "$grep" || true; else cat; fi
-  } | tail -n "$last" | sed "s/^/  /"
-  echo "  -- ${p/#$HOME/~}$([[ -n "$since" ]] && echo "  (last 2MB scanned, since '$since')")"
+    if [[ -n "$grep" ]]; then grep -a -E -- "$grep" || true; else cat; fi
+  } | tail -n "$last" | cut -c1-400 | sed "s/^/  /"
+  echo "  -- ${p/#$HOME/~}$([[ $new -eq 1 ]] && echo "  (since mark at $off)")$([[ -n "$since" ]] && echo "  (since '$since')")"
 }
 
 cmd_grep() {
@@ -412,7 +441,11 @@ PY
   esac
 }
 
-cmd_help() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
+cmd_fn() {
+  python3 -I "$REPO/scripts/dnfn.py" --default "$REPO/battle-server-mod/src/dn_host_loadout.cpp" "$@"
+}
+
+cmd_help() { sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'; }
 
 case "${1:-help}" in
   env)      shift; cmd_env "$@" ;;
@@ -434,6 +467,9 @@ case "${1:-help}" in
   host-deploy) shift; cmd_host_deploy "$@" ;;
   dis)      shift; cmd_dis "$@" ;;
   boss)     shift; cmd_boss "$@" ;;
+  fn)       shift; cmd_fn "$@" ;;
+  pak)      shift; [[ -n "${1:-}" ]] || die "usage: dn pak RX [OUTDIR]"
+            python3 -I "$REPO/tools/pakx.py" "$(dirname "$EXE")/../../Content/Paks" "$@" ;;
   cmd)      shift; curl -sS --data-binary "$*" http://127.0.0.1:8083/admin/command ;;
   help|-h|--help) cmd_help ;;
   *) die "unknown command '$1' — dn help" ;;

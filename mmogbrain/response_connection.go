@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 	"github.com/sirupsen/logrus"
 )
 
@@ -106,6 +106,11 @@ func handleMmogConn(log *logrus.Logger, conn net.Conn) {
 	defer func() {
 		if state.squadRegistered != "" {
 			squadHubInstance.disconnected(state.squadRegistered)
+			// Gone for good (no other connection of theirs): out of their
+			// custom room too, so it does not wait for them (custom_rooms.go).
+			if !squadHubInstance.isOnline(state.squadRegistered) {
+				customRoomDisconnected(state.squadRegistered)
+			}
 		}
 	}()
 	lastActivity := time.Now()
@@ -281,7 +286,11 @@ type mmogConnState struct {
 	// registered before it.
 	registeredAt time.Time
 	// contractPeriod is the daily contract period this connection last saw.
-	contractPeriod           int64
+	contractPeriod int64
+	// playerGetAt is when YA_PlayerGet was answered; loginContractPushes
+	// counts the contract refreshes sent since (loginContractPushDelays).
+	playerGetAt              time.Time
+	loginContractPushes      int
 	loginResponseSent        bool
 	playerGetResponded       bool
 	pendingPlayerPurchases   []protocol.AppFrame // delayed until YA_PlayerGet marks bootstrap ready
@@ -293,6 +302,11 @@ type mmogConnState struct {
 	staticFleetDataReceived  bool
 	fleetEligibilityReceived bool
 	playerFleetsReceived     bool
+	// fleetsRequestID is the id of the client's latest YA_PlayerFleets request
+	// (fleetsRequestSeen once there was one), kept for refreshPlayerFleets.
+	fleetsRequestID   [16]byte
+	fleetsRequestType uint16
+	fleetsRequestSeen bool
 	// gatewayReadySignalled records that we have told the gateway the client
 	// has player data. Deliberately NOT set the moment we write the
 	// YA_PlayerGet response: the client processes HTTP callbacks well before
@@ -365,6 +379,9 @@ func flushPendingTechTree(log *logrus.Logger, conn net.Conn, remote string, appE
 }
 
 func handlePlayerGetSatisfied(log *logrus.Logger, conn net.Conn, remote string, appEncoder *protocol.StreamCipher, encryptResponses bool, state *mmogConnState, source string) error {
+	if !state.playerGetResponded {
+		state.playerGetAt = time.Now()
+	}
 	state.playerGetResponded = true
 	if len(state.pendingStaticFleetData) > 0 {
 		pending := state.pendingStaticFleetData
@@ -652,14 +669,20 @@ func processMmogAppFrames(log *logrus.Logger, conn net.Conn, remote string, fram
 				log.WithFields(logrus.Fields{"remote": remote, "pid": state.playerPID}).Info("mmog: withholding YA_GetDailyContractsData response (DN_ANSWER_DAILY_CONTRACTS=0)")
 				continue
 			}
-			// Answer it only once player data exists client-side, through the
-			// queue flushed after YA_PlayerGet -- the ordering YA_PlayerFleets
-			// was proven to need. Not proven necessary here; it costs nothing.
-			if requestName == "YA_GetDailyContractsData" && !state.playerGetResponded {
-				state.pendingDailyContracts = append(state.pendingDailyContracts, frame)
-				log.WithFields(logrus.Fields{"remote": remote, "pid": state.playerPID}).Info("mmog: deferring YA_GetDailyContractsData until YA_PlayerGet")
-				continue
-			}
+			// Answered as it arrives, in the client's own order. REMOVED
+			// 2026-11-18: this was held until after YA_PlayerGet ("not proven
+			// necessary here; it costs nothing"). It did cost: the client asks
+			// for it inside its YA_UserLogin success handler (0x2A3AF90 ->
+			// 0x2A33A90 -> 0x2A33640), before YA_PlayerGet. The ContractTable
+			// reply fills the quest collection (0x2A25788 -> parse 0x2A6B7F0 ->
+			// mmog+0x1070 -> quest cycle 0x3FE800), and the YA_PlayerGet reply
+			// ends by firing mmog+0xEB0 (0x2A256E6), which the contracts manager
+			// binds (0x308120) to its list build 0x306700. Deferred, the list
+			// was built from an empty collection at hangar entry: every slot on
+			// cooldown until a match (player reports 2026-11-17). THEORY until a
+			// login shows contracts without a match. The July hangar-entry
+			// recursion this ordering once guarded against was the EMPTY
+			// ContractTable (fixed 2026-09-25, see above).
 			// Defer the fleet response until player data exists client-side.
 			// Live Wine-client testing (2026-07-27) showed the client rejects a
 			// byte-perfect, non-empty Fleets array with "Invalid fleet data,
@@ -695,6 +718,9 @@ func processMmogAppFrames(log *logrus.Logger, conn net.Conn, remote string, fram
 				state.pendingTechTree = append(state.pendingTechTree, frame)
 				log.WithFields(logrus.Fields{"remote": remote, "pid": state.playerPID}).Info("mmog: deferring YA_GetTechTree until YA_PlayerGet is answered")
 				continue
+			}
+			if requestName == "YA_PlayerFleets" {
+				state.fleetsRequestID, state.fleetsRequestType, state.fleetsRequestSeen = frame.RequestID, frame.MsgType, true
 			}
 			if requestName == "YA_PlayerFleets" && !deferPlayerFleetsDisabled && !state.playerGetResponded {
 				state.pendingPlayerFleets = append(state.pendingPlayerFleets, frame)
@@ -764,11 +790,8 @@ func processMmogAppFrames(log *logrus.Logger, conn net.Conn, remote string, fram
 			// after YA_PlayerFleets below; the client rebuilds its fleet list
 			// from it, so repeating it is harmless.
 			if (requestName == "YA_UnlockItem" || requestName == "YA_PurchaseItem") && isShipItem(firstMmogInt32Field(frame.Payload, "ItemID", "itemID", "itemId")) {
-				if pushID, err := uuid.NewRandom(); err == nil {
-					push := protocol.BuildResponseFrame(pushID, frame.MsgType, buildMmogFleetUpdatePush(state.playerPID))
-					if err := writeMmogAppResponse(log, conn, remote, pushID, "YA_FleetUpdate", push, appEncoder, encryptResponses, "fleet update push failed", "sent YA_FleetUpdate push after a ship unlock"); err != nil {
-						return err
-					}
+				if err := refreshPlayerFleets(log, conn, remote, appEncoder, encryptResponses, state, "a ship unlock"); err != nil {
+					return err
 				}
 			}
 			if requestName == "YA_PlayerFleets" {
@@ -985,6 +1008,31 @@ func processMmogAppFrames(log *logrus.Logger, conn net.Conn, remote string, fram
 // at "Searching" -- because the client sent nothing at all in that window and
 // the timeout path just continued. Driving it from the timeout as well bounds
 // the wait by the read deadline instead of by the client's whim.
+// loginContractPushDelays are when, after YA_PlayerGet, the player's contracts
+// go out again as a YA_ContractRefresh push.
+//
+// At login the contract screen showed every slot in cooldown ("new contracts
+// in 3 hours") although the player had four active contracts (operator
+// 2026-11-03, a test account: the four were assigned at login, in the same
+// second YA_PlayerGet was answered). UI_Screen_Contracts.UpdateContracts sets
+// SetStateCooldown on every slot past the end of GetListOfContracts, so the
+// client's list was EMPTY. That list is built by
+// UYContractsManager::HandleOnPlayerContractsUpdated (0x306700, named in its
+// binder 0x306A50), which looks every entry up in the quest collection's map
+// (+0x98, 0x3FC150) and drops the ones it cannot find. The map is filled from
+// YA_GetDailyContractsData's ContractTable, and that reply goes out AFTER
+// YA_PlayerGet (the deferral in handleMmogConn), so when the player data
+// arrives no entry resolves. Nothing rebuilt the list until a match changed
+// a contract (battle_result.go's refresh push): all 13 sessions with a claim,
+// reroll or remove from 2026-11-01 to 11-03 had played a match first.
+// YA_ContractRefresh (0x2A391E0) re-reads the entries into +0x39C0 and fires
+// +0x10E0, which the manager binds to 0x306700 (0x308120).
+//
+// GUESS: the two delays. The manager is a lazily created singleton
+// (0x2FE190) that binds +0x10E0 when first asked for, and when that happens
+// in the login flow is not traced; the second push covers a late one.
+var loginContractPushDelays = []time.Duration{3 * time.Second, 30 * time.Second}
+
 func pushMatchProgress(log *logrus.Logger, conn net.Conn, remote string, msgType uint16, appEncoder *protocol.StreamCipher, encryptResponses bool, state *mmogConnState) error {
 	// Squad pushes queued for this player by other players' requests
 	// (squads.go). Runs on every client ping (5 s) and idle tick.
@@ -1008,6 +1056,13 @@ func pushMatchProgress(log *logrus.Logger, conn net.Conn, remote string, msgType
 			}
 			state.contractPeriod = period
 		}
+		// The contracts at login: re-sent once the quest catalogue is on the
+		// client (loginContractPushDelays).
+		if state.playerGetResponded && state.loginContractPushes < len(loginContractPushDelays) &&
+			time.Since(state.playerGetAt) >= loginContractPushDelays[state.loginContractPushes] {
+			squadHubInstance.push(state.squadRegistered, buildMmogContractRefreshPush(state.squadRegistered))
+			state.loginContractPushes++
+		}
 		switch squadHubInstance.takeArm(state.squadRegistered) {
 		case 1: // queued by their squad's leader
 			state.queuedForMatch = true
@@ -1024,6 +1079,12 @@ func pushMatchProgress(log *logrus.Logger, conn net.Conn, remote string, msgType
 				continue
 			}
 			name := protocol.FirstStringField(payload, "RT")
+			if name == "YA_FleetUpdate" { // a ship granted outside this connection (bundle, admin)
+				if err := refreshPlayerFleets(log, conn, remote, appEncoder, encryptResponses, state, "a ship grant"); err != nil {
+					return err
+				}
+				continue
+			}
 			frame := protocol.BuildResponseFrame(pushID, msgType, payload)
 			if err := writeMmogAppResponse(log, conn, remote, pushID, name, frame, appEncoder, encryptResponses, "squad push failed", "sent squad push"); err != nil {
 				return err
@@ -1131,6 +1192,40 @@ func connectPushGateOpen(status mmogMatchmakingStatus) (bool, string) {
 		return true, "delay"
 	}
 	return false, ""
+}
+
+// refreshPlayerFleets makes the client take its fleet list again in the middle
+// of a session, so a fleet a new ship unlocks (unlockedFleets) shows without
+// a restart (player report 2026-11-16: Veteran stayed locked after buying
+// tier 3 ships until the game was restarted).
+//
+// The client has no push for fleets. Read in the exe 2026-11-16:
+//   - "YA_FleetUpdate", which this server pushed after a ship unlock since
+//     2026-09-30, is not a message the client handles: its response
+//     dispatcher (0x2A23440, chunk 0x2A236C2-0x2A31A32) compares 95 RT names
+//     and that is not one; the one reference to the string (0x2A4C970) is a
+//     REQUEST the client sends, with a SquadID. The push was ignored.
+//   - The client asks for its fleets itself only at login and when the
+//     hangar menu initialises (AYMenu::InitializeMenu -> 0x4B9A50 ->
+//     0x35A1A0 -> 0x2A1FC60), i.e. after a restart or a match.
+//   - The YA_PlayerFleets handler is picked by request id, not by name: the
+//     dispatcher compares the frame's 16-byte id with the id of the client's
+//     latest YA_PlayerFleets request (interface +0x3730, 0x2A263DB ->
+//     0x2A58550) and then parses "result" (0x2A77910) and fires the
+//     fleet-updated delegate (+0xA50). Only the request sender writes
+//     +0x3730; nothing clears it after a reply.
+//
+// So a second reply under that same request id runs the client's own fleet
+// handler again. GUESS: that the transport hands such a frame to the
+// dispatcher (pushes under ids the client never sent do arrive there). NOT
+// verified in a client.
+func refreshPlayerFleets(log *logrus.Logger, conn net.Conn, remote string, appEncoder *protocol.StreamCipher, encryptResponses bool, state *mmogConnState, why string) error {
+	if !state.fleetsRequestSeen || !state.playerGetResponded {
+		return nil // nothing asked yet: the login reply will carry the fleets
+	}
+	frame := buildMmogRequestResponseFrame(state.fleetsRequestID, state.fleetsRequestType, "YA_PlayerFleets", state.playerPID, nil)
+	log.WithFields(logrus.Fields{"remote": remote, "pid": state.playerPID, "why": why}).Info("mmog: fleets sent again under the client's last YA_PlayerFleets request id")
+	return writeMmogAppResponse(log, conn, remote, state.fleetsRequestID, "YA_PlayerFleets", frame, appEncoder, encryptResponses, "fleet refresh failed", "sent YA_PlayerFleets again after "+why)
 }
 
 func writeMmogAppResponse(log *logrus.Logger, conn net.Conn, remote string, requestID [16]byte, requestName string, response []byte, appEncoder *protocol.StreamCipher, encryptResponses bool, warnMsg string, infoMsg string) error {

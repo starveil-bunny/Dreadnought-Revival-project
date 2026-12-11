@@ -1,18 +1,14 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Dreadnought</title>
+<title>Dreadnought Revival</title>
 <!--
-  The launcher page, laid out like the original Dreadnought launcher (the
-  DIRECT 5 skin inside DreadnoughtLauncher.exe: main.html / main.css). Its
-  geometry is copied from that stylesheet: a 1105x620 borderless window, the
-  logo top left with the menu under it at y=105, the 151px box and the
-  minimize/close glyphs top right, PLAY GAME 348px wide at (742,70), the news
-  carousel 710x403 at (15,143) beside a 350x403 panel, the copyright line and
-  the right-hand footer at the bottom, and the account dialogs as two 432px
-  boxes side by side (#linkcreate). The background, logo and fonts are the
-  original files, read from the player's own DreadnoughtLauncher.exe
-  (origassets_windows.go, dnAssets); without that file the page keeps the
-  same layout in its own colours.
+  The launcher page: a 1105x620 borderless window with a compact HUD layout —
+  the wordmark top left with the menu under it, the status box and the
+  minimize/close buttons top right, PLAY GAME at the right, the news carousel
+  beside a side panel, and the account dialogs as two boxes side by side.
+  All styling is the launcher's own (original CSS, system font fallbacks);
+  no files of the original game or its launcher are read, embedded or
+  distributed (IP policy: nothing of the original game ships with this exe).
 -->
 <style>
   :root { color-scheme: dark; --orange:#f23404; --orange-dark:#B22B0A; --dim:#636363; --teal:#235757; --ok:#6bdbdf; }
@@ -27,21 +23,17 @@
   #frame { position:relative; width:1105px; height:620px; overflow:hidden; background-color:#040507;
     background-image: radial-gradient(ellipse at 72% 28%, #1b2a33 0%, #0b1116 45%, #040507 100%);
     background-repeat:no-repeat; background-size:100% auto; }
-  .skin #frame { background-image: var(--bg); }
   body:not(.browser) #frame { transform-origin:0 0; }
   body.browser #frame { box-shadow: 0 0 0 1px #1c1c1d, 0 20px 60px rgba(0,0,0,.6); }
 
-  /* icons: the original's icon font when present, plain characters without it */
+  /* icons: plain characters */
   .ic { font-style:normal; display:inline-block; }
   .ic::before { content: attr(data-f); }
-  .skin .ic::before { content: attr(data-g); font-family:"dn-fonts"; }
 
   /* header */
   .brand { position:absolute; left:0; top:0; width:485px; height:88px; }
-  .skin .brand { background: var(--logo) no-repeat top left; background-size:auto 105px; }
   .brand span { position:absolute; left:16px; top:6px; font:400 64px/1 "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif;
     letter-spacing:.06em; text-transform:uppercase; color:#fff; }
-  .skin .brand span { display:none; }
   #nav { position:absolute; top:105px; left:14px; margin:0; padding:0; list-style:none; display:flex; }
   #nav li { margin-right:30px; }
   #nav a { display:block; padding:5px; font:300 22px/1.2 "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif;
@@ -93,6 +85,31 @@
   #panel .news a { color:#fff; text-decoration:none; cursor:pointer; }
   #panel .news a:hover { color:var(--orange); }
   #panel .spacer { flex:1; }
+  /* patch notes: the project page's RSS feed (patchnotes.go), in the big
+     "Welcome" tile of the carousel (the server's first text tile), scrolling
+     under its heading -- the side panel was too narrow to read them. */
+  .tile.notes .body { bottom:0; padding:24px 30px 14px 36px; display:flex; flex-direction:column; }
+  .tile.notes .body h2 { font-size:36px; margin-bottom:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .tile.notes .body > p { margin-bottom:10px; }
+  .tile.notes .body h4 { margin:0; font:300 24px/1.1 "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif; text-transform:uppercase; color:#9a9a9a;
+    border-bottom:1px solid #333; padding-bottom:2px; display:flex; }
+  .tile.notes .body h4 .linkbtn { margin-left:auto; font-size:20px; }
+  #notes { flex:1; min-height:0; overflow-y:auto; margin:6px -14px 0 0; padding-right:14px; scrollbar-width:thin; scrollbar-color:#555 transparent; }
+  #notes .note { padding:8px 0 12px; border-bottom:1px solid #2a2a2a; }
+  #notes .note:last-child { border-bottom:0; }
+  #notes h2 { font:300 26px/1.2 "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif; text-transform:uppercase; color:#fff; margin-bottom:4px; }
+  #notes h2.link { cursor:pointer; transition:color .5s; }
+  #notes h2.link:hover { color:var(--orange); }
+  #notes p { font-size:15px; line-height:1.5; color:#d8d8d8; margin:6px 0 2px; max-width:none; white-space:normal; }
+  #notes strong, #notes b { color:#fff; font-weight:normal; }
+  #notes p strong:only-child { font:300 20px/1.2 "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif; text-transform:uppercase; }
+  #notes ul, #notes ol { margin:0; padding-left:20px; }
+  #notes li { font-size:15px; line-height:1.5; color:#b9b9b9; margin-bottom:3px; }
+  #notes a { color:#fff; cursor:pointer; } #notes a:hover { color:var(--orange); }
+  #panel .links { display:flex; margin:0 0 6px; white-space:nowrap; }
+  #panel .links .linkbtn { font-size:18px; }
+  #panel .links #patreon { margin:0 0 0 auto; color:var(--orange); }
+  #panel .links #patreon:hover { color:#fff; }
   #panel .key { font-size:18px; line-height:24px; text-transform:uppercase; color:#888; }
   #panel .captain { font-size:30px; line-height:1.1; text-transform:uppercase; color:#fff; word-break:break-all; }
   .msg { min-height:24px; font:300 18px/24px "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif; text-transform:uppercase; color:#fff; }
@@ -116,16 +133,18 @@
   .box .error.good { color:var(--ok); }
   .account { width:432px; height:452px; }
   .account .btn { position:absolute; bottom:16px; left:116px; min-width:200px; }
-  #login { left:80px; } #register { left:593px; }
-  #cert .box, #settings .box { left:252px; width:600px; }
-  #cert p, #settings p { font-size:14px; line-height:1.5; color:#d8d8d8; margin-bottom:12px; }
-  #cert b { color:#fff; font-weight:normal; }
+  #login, #reset { left:80px; } #register { left:593px; }
+  .account .forgot { position:absolute; bottom:64px; left:42px; }
+  #cert .box, #settings .box, #gwog .box { left:252px; width:600px; }
+  #cert p, #settings p, #gwog p { font-size:14px; line-height:1.5; color:#d8d8d8; margin-bottom:12px; }
+  #cert b, #gwog b { color:#fff; font-weight:normal; }
   .fp { font:12px/1.5 Consolas, monospace; color:#d8d8d8; word-break:break-all; user-select:text; background:rgba(0,0,0,.5);
     border:1px solid #333; padding:8px 10px; margin:2px 0 12px; }
   .buttons { display:flex; justify-content:center; gap:10px; margin-top:6px; }
   #settings { position:absolute; inset:0; z-index:10; background:rgba(4,5,7,.55); display:none; }
   #settings.shown { display:block; }
-  #settings .box { top:68px; background:rgba(9,15,15,.94); }
+  .browser .desktop-only { display:none; }
+  #settings .box { top:68px; max-height:540px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:#555 transparent; background:rgba(9,15,15,.94); }
   .path { font-size:14px; color:#fff; word-break:break-all; user-select:text; }
   .path.missing { color:var(--orange); }
   .small { font-size:12px; color:#8a8a8a; }
@@ -147,17 +166,38 @@
   #gamesrc { display:none; }
   #skin { display:block; width:100%; height:32px; padding:0 8px; font:15px Helvetica, Arial, sans-serif; color:#000; background:#fff; border:1px solid #a9a9a9; }
   #settings .cols { display:flex; gap:24px; align-items:flex-end; }
-  .srv { display:flex; align-items:baseline; gap:10px; width:100%; padding:3px 8px; margin-bottom:3px; text-align:left; cursor:pointer;
-    background:rgba(0,0,0,.35); border:1px solid #333; color:#d8d8d8; font:300 18px/24px "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif; text-transform:uppercase; }
-  .srv:hover { color:var(--orange); }
-  .srv.sel { border-color:var(--orange); color:#fff; cursor:default; }
-  .srv small { flex:1; font:12px "PlanerRegular","Segoe UI",sans-serif; text-transform:none; color:#8a8a8a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .srv .x { color:#8a8a8a; } .srv .x:hover { color:var(--orange); }
+  .srv .x { position:absolute; right:10px; top:6px; color:#8a8a8a; } .srv .x:hover { color:var(--orange); }
   .addrow { display:flex; gap:10px; align-items:center; margin:4px 0 2px; }
   .addrow input[type=text] { flex:1; margin:0 !important; width:auto !important; }
   .box select { display:block; width:200px; height:28px; margin-bottom:8px; font:15px Helvetica, Arial, sans-serif; color:#000; background:#fff; border:1px solid #a9a9a9; }
   #server .box, #ca .box { left:252px; width:600px; }
   #ca textarea { display:block; width:100%; height:120px; margin-bottom:6px; padding:6px; font:12px/1.4 Consolas, monospace; color:#000; background:#fff; border:1px solid #a9a9a9; user-select:text; resize:none; }
+  .account .remember { margin-top:4px; width:344px; }
+
+  /* server picker */
+  #servers .box { left:252px; width:600px; }
+  #srv-list { max-height:300px; overflow-y:auto; margin-bottom:6px; }
+  .srv { position:relative; display:block; width:100%; margin:0 0 6px; padding:6px 12px; text-align:left; cursor:pointer;
+    color:#fff; background:rgba(0,0,0,.45); border:1px solid #333; font:inherit; transition:border-color .3s; }
+  .srv:hover { border-color:#6c6c6c; }
+  .srv.on { border-color:var(--orange); cursor:default; }
+  .srv .n { display:block; font:300 24px/1.1 "Teko","Bahnschrift SemiCondensed","Bahnschrift",sans-serif; text-transform:uppercase; }
+  .srv .d { display:block; font-size:12px; color:#9a9a9a; word-break:break-all; }
+  #signin-server { position:absolute; left:80px; top:552px; color:#9a9a9a; font-size:13px; }
+  #signin-server b { color:#fff; font-weight:normal; margin-right:10px; }
+  #update { position:absolute; left:500px; top:22px; width:360px; text-align:right; font-size:12px; color:#d8d8d8; z-index:4; }
+  #update .linkbtn { margin:0 0 0 10px; font-size:18px; line-height:16px; color:var(--orange); }
+  #update .linkbtn:hover { color:#fff; }
+  #update.bad { color:var(--orange); }
+  #note { position:absolute; right:15px; top:50px; width:600px; text-align:right; color:var(--ok); font-size:12px; pointer-events:none; }
+  #cert-origin { margin:-2px 0 4px; color:#9a9a9a; }
+  #certlist { max-height:48px; overflow-y:auto; }
+  .key small { font:12px/1.4 "PlanerRegular","Segoe UI",sans-serif; text-transform:none; color:#8a8a8a; margin-left:8px; }
+  #serverrow { display:flex; gap:16px; align-items:baseline; }
+  #serverrow .path { flex:1; min-width:0; }
+  #certlist .row { display:flex; gap:10px; align-items:baseline; font-size:13px; color:#d8d8d8; }
+  #certlist .row span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #certlist .row .linkbtn { margin:0; font-size:16px; }
 
   /* footer */
   .copyright { position:absolute; left:18px; bottom:26px; color:var(--dim); letter-spacing:.02em; }
@@ -166,13 +206,15 @@
 <div id="frame">
   <h1 class="brand" data-drag><span>Dreadnought</span></h1>
   <ul id="nav" hidden>
+    <li><a onclick="openServers()">Server</a></li>
     <li><a onclick="openSettings()">Settings</a></li>
     <li><a onclick="openLogs()">Game logs</a></li>
     <li><a onclick="signOut()">Sign out</a></li>
   </ul>
   <div id="status" title="">Connecting…</div>
-  <button class="winbtn" id="minimize" title="Minimize" onclick="dnWindow('minimize')"><i class="ic" data-g="&#xe63e;" data-f="&#x2014;"></i></button>
-  <button class="winbtn" id="close" title="Close" onclick="dnWindow('close')"><i class="ic" data-g="&#xe640;" data-f="&#x2715;"></i></button>
+  <div id="update" hidden></div>
+  <button class="winbtn" id="minimize" title="Minimize" onclick="dnWindow('minimize')"><i class="ic" data-f="&#x2014;"></i></button>
+  <button class="winbtn" id="close" title="Close" onclick="dnWindow('close')"><i class="ic" data-f="&#x2715;"></i></button>
 
   <!-- signed in: news and PLAY GAME -->
   <section class="view" id="home">
@@ -180,17 +222,22 @@
     <div id="carousel">
       <div id="tiles"></div>
       <div id="dots"></div>
-      <i class="ic loading" id="loading" data-g="&#xe63d;" data-f="&#x2699;"></i>
+      <i class="ic loading" id="loading" data-f="&#x2699;"></i>
       <div class="state-box" id="offline" hidden>
-        <i class="ic" data-g="&#xe642;" data-f="!"></i>
+        <i class="ic" data-f="!"></i>
         <h2>Cannot reach the server</h2>
         <p id="offline-why"></p>
         <button class="btn" onclick="reloadNews()">Try again</button>
       </div>
     </div>
     <div id="panel">
+      <!-- the server's own half tiles (server status); the patch notes are in
+           the carousel's welcome tile (notesTile) -->
       <div class="news" id="half"></div>
       <div class="spacer"></div>
+      <div class="links">
+        <button class="linkbtn" id="patreon" title="Support the project on Patreon" hidden>Support on Patreon</button>
+      </div>
       <div class="key">Captain</div>
       <div class="captain" id="name"></div>
       <div class="msg" id="playmsg"></div>
@@ -206,7 +253,24 @@
       <input id="login-id" type="text" autocomplete="username" maxlength="254" spellcheck="false">
       <label class="key" for="login-pw">Password</label>
       <input id="login-pw" type="password" autocomplete="current-password" maxlength="256">
+      <label class="option remember"><input type="checkbox" id="login-remember" checked><span>Remember me<small>Keeps your password, encrypted for your Windows user, so the launcher signs you in by itself.</small></span></label>
+      <div class="forgot"><button type="button" class="linkbtn" onclick="openReset()">Forgot password?</button></div>
       <button class="btn" id="login-go" type="submit">Sign in</button>
+    </form>
+    <!-- "Forgot password?": a code by email, then a new password (account.go) -->
+    <form class="box account" id="reset" hidden onsubmit="submitReset(event)">
+      <h1>Reset password</h1>
+      <div class="error" id="reset-msg"></div>
+      <label class="key" for="reset-email">Email of your account</label>
+      <input id="reset-email" type="email" autocomplete="email" maxlength="254" spellcheck="false">
+      <div id="reset-step2" hidden>
+        <label class="key" for="reset-code">Code from the email</label>
+        <input id="reset-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" spellcheck="false">
+        <label class="key" for="reset-pw">New password</label>
+        <input id="reset-pw" type="password" autocomplete="new-password" maxlength="256">
+      </div>
+      <div class="forgot"><button type="button" class="linkbtn" onclick="closeReset()">Back to sign in</button></div>
+      <button class="btn" id="reset-go" type="submit">Send code</button>
     </form>
     <form class="box account" id="register" onsubmit="submitForm(event, 'register')">
       <h1>Create new account</h1>
@@ -217,8 +281,25 @@
       <input id="reg-email" type="email" autocomplete="email" maxlength="254" spellcheck="false">
       <label class="key" for="reg-pw">Password</label>
       <input id="reg-pw" type="password" autocomplete="new-password" maxlength="256">
+      <label class="option remember"><input type="checkbox" id="reg-remember" checked><span>Remember me</span></label>
       <button class="btn" id="register-go" type="submit">Create account</button>
     </form>
+    <div id="signin-server">SERVER <b class="srvname"></b><button class="linkbtn" onclick="openServers()">Change…</button></div>
+  </section>
+
+  <!-- the server picker (servers_windows.go): built-in, serverlist.yaml, added -->
+  <section class="view" id="servers">
+    <div class="box">
+      <h1>Choose a server</h1>
+      <div id="srv-list"></div>
+      <form class="addrow" onsubmit="event.preventDefault(); addServer('srv-addr')">
+        <input id="srv-addr" type="text" placeholder="Address" spellcheck="false">
+        <button class="linkbtn" type="submit">Add</button>
+      </form>
+      <div class="error" id="srvmsg"></div>
+      <div class="buttons"><button class="btn btn-cancel" id="srv-back" onclick="serverBack()">Back</button></div>
+      <p class="small" id="srv-source"></p>
+    </div>
   </section>
 
   <!-- first start: the server's certificate -->
@@ -231,26 +312,15 @@
         certificates. No administrator rights are needed. Windows asks you to confirm;
         choose <b>Yes</b>.</p>
       <label class="key">SHA-256 fingerprint</label>
+      <div class="small" id="cert-origin"></div>
       <div class="fp" id="cert-fp"></div>
-      <p class="small">To remove it later: run certmgr.msc, open Trusted Root Certification
-        Authorities, Certificates, and delete it.</p>
+      <p class="small">Removed again once unused for 30 days, or any time under Settings.</p>
       <div class="error" id="certmsg"></div>
       <div class="buttons">
         <button class="btn" id="cert-go" onclick="installCert()">Install certificate</button>
         <button class="btn btn-cancel" onclick="afterCert()">Not now</button>
       </div>
     </div>
-  </section>
-
-  <!-- first start without a built-in server -->
-  <section class="view" id="server">
-    <form class="box" onsubmit="event.preventDefault(); addServer('sv-addr')">
-      <h1>Server</h1>
-      <label class="key" for="sv-addr">Address</label>
-      <input id="sv-addr" type="text" spellcheck="false" style="width:100%">
-      <div class="error" id="sv-msg"></div>
-      <div class="buttons"><button class="btn" type="submit">Connect</button></div>
-    </form>
   </section>
 
   <!-- a server that does not hand out its certificate -->
@@ -269,6 +339,20 @@
     </div>
   </section>
 
+  <!-- gwog's Dreadnought Revival Patch found in the game folder (gwogmod_windows.go) -->
+  <section class="view" id="gwog">
+    <div class="box">
+      <h1>Incompatible mod detected</h1>
+      <p><b>gwog's Dreadnought Revival Patch</b> is installed in your game folder and is
+        not compatible with this launcher.</p>
+      <div class="error" id="gwogmsg"></div>
+      <div class="buttons">
+        <button class="btn" id="gwog-go" onclick="removeGwog()">Uninstall</button>
+        <button class="btn btn-cancel" id="gwog-keep" onclick="keepGwog()">Keep</button>
+      </div>
+    </div>
+  </section>
+
   <!-- SETTINGS: game folder, options, server -->
   <section id="settings" onclick="if (event.target === this) closeSettings()">
     <div class="box">
@@ -281,6 +365,10 @@
         <button class="linkbtn" onclick="pickGame()">Change…</button>
         <button class="linkbtn" id="autogame" onclick="autoGame()" hidden>Use automatic detection</button>
       </div>
+      <div id="gwog-row" hidden>
+        <div class="small">gwog's Dreadnought Revival Patch: kept, turned off while this launcher's games start.</div>
+        <div class="links"><button class="linkbtn" onclick="removeGwogFromSettings()">Uninstall</button></div>
+      </div>
       <div id="gamedir-row" hidden>
         <input id="gamedir" type="text" placeholder="C:\Games\Dreadnought" spellcheck="false">
         <div class="links"><button class="linkbtn" onclick="typedGameDir()">Use this folder</button></div>
@@ -289,16 +377,19 @@
         <span>Show the game's log window</span></label>
       <label class="option"><input type="checkbox" id="opt-verboseLog" onchange="setOpt('verboseLog', this)">
         <span>Detailed log<small>For bug reports. Makes the log file much larger.</small></span></label>
+      <label class="option"><input type="checkbox" id="opt-logUpload" onchange="setOpt('logUpload', this)">
+        <span>Send my game log and crash reports to the server team<small>After each game, and the crash report when the game crashes, to help fix bugs. Your sign-in token and Windows computer and user names are removed first.</small></span></label>
+      <label class="option desktop-only"><input type="checkbox" id="opt-closeOnPlay" onchange="setOpt('closeOnPlay', this)">
+        <span>Close the launcher when the game starts<small>Off: it hides and comes back when the game closes.</small></span></label>
+      <label class="option desktop-only"><input type="checkbox" id="opt-trayMinimize" onchange="setOpt('trayMinimize', this)">
+        <span>Minimize to the system tray</span></label>
+      <label class="key" style="margin-top:8px">Server</label>
+      <div id="serverrow"><div class="path" id="serverline"></div>
+        <button class="linkbtn" onclick="closeSettings(); openServers()">Change…</button></div>
+      <label class="key" style="margin-top:6px">Server certificates<small>removed after 30 days without use</small></label>
+      <div id="certlist"></div>
       <div class="error" id="gamemsg"></div>
       </div><div>
-      <label class="key">Server</label>
-      <div id="srv-list"></div>
-      <form class="addrow" onsubmit="event.preventDefault(); addServer('srv-addr')">
-        <input id="srv-addr" type="text" placeholder="Address" spellcheck="false">
-        <button class="linkbtn" type="submit">Add</button>
-      </form>
-      <div class="small" id="serverline" hidden></div>
-      <div class="error" id="srv-msg"></div>
       <label class="key" style="margin-top:8px" for="skin">Skin</label>
       <select id="skin" onchange="setSkin(this.value)"></select>
       </div></div>
@@ -307,8 +398,9 @@
     </div>
   </section>
 
-  <div class="copyright">DREADNOUGHT COMMUNITY PRIVATE SERVER. Not affiliated with Grey Box, Six Foot or YAGER.</div>
+  <div class="copyright">DREADNOUGHT COMMUNITY PRIVATE SERVER. Not affiliated with Grey Box, Six Foot or YAGER.<span id="version"></span></div>
   <div id="where"></div>
+  <div id="note"></div>
 </div>
 <script>
   const $ = id => document.getElementById(id);
@@ -338,23 +430,6 @@
   let state = {};
   let server = { name: '', ip: '' };
 
-  // ---- the original skin --------------------------------------------------
-  async function loadSkin() {
-    if (typeof window.dnAssets !== 'function') return;
-    let r;
-    try { r = await dnAssets(); } catch (e) { return; }
-    if (!r || !r.assets) return;
-    const a = r.assets;
-    const style = document.createElement('style');
-    style.textContent =
-      '@font-face{font-family:"Teko";font-weight:300;src:url(' + a.teko + ') format("woff2")}' +
-      '@font-face{font-family:"PlanerRegular";src:url(' + a.planer + ') format("woff2")}' +
-      '@font-face{font-family:"dn-fonts";src:url(' + a.icons + ') format("woff")}' +
-      ':root{--bg:url(' + a.background + ');--logo:url(' + a.logo + ')}';
-    document.head.append(style);
-    document.body.classList.add('skin');
-  }
-
   // ---- the borderless window: drag by the background ----------------------
   // dnCanDrag also tells the Linux window what is under the pointer: it has to
   // start the move inside the press itself (run/dn-launcher-window.py).
@@ -366,10 +441,9 @@
 
   // ---- views --------------------------------------------------------------
   function show(view) {
-    for (const v of ['server', 'ca', 'cert', 'signin', 'home']) $(v).classList.toggle('shown', v === view);
+    for (const v of ['servers', 'ca', 'cert', 'gwog', 'signin', 'home']) $(v).classList.toggle('shown', v === view);
     $('nav').hidden = view !== 'home';
-    if (view === 'signin') setTimeout(() => $('login-id').focus(), 50);
-    if (view === 'server') setTimeout(() => $('sv-addr').focus(), 50);
+    if (view === 'signin') setTimeout(() => $($('login-id').value ? 'login-pw' : 'login-id').focus(), 50);
   }
   function say(el, text, kind) { $(el).textContent = text || ''; $(el).className = $(el).className.replace(/\s*\b(bad|good)\b/g, '') + (kind ? ' ' + kind : ''); }
 
@@ -381,8 +455,44 @@
     say('login-msg', ''); say('register-msg', '');
     $(mode + '-go').disabled = true;
     say(mode + '-msg', 'Contacting the server…', 'good');
-    if (mode === 'register') dnSubmit('register', $('reg-name').value, $('reg-email').value, $('reg-pw').value);
-    else dnSubmit('login', '', $('login-id').value, $('login-pw').value);
+    if (mode === 'register') dnSubmit('register', $('reg-name').value, $('reg-email').value, $('reg-pw').value, $('reg-remember').checked);
+    else dnSubmit('login', '', $('login-id').value, $('login-pw').value, $('login-remember').checked);
+  }
+  // ---- forgot password (dnReset: launcher_api_windows.go PasswordReset) ----
+  let resetStep = 'send';
+  function openReset() {
+    resetStep = 'send';
+    $('reset-step2').hidden = true; $('reset-go').textContent = 'Send code'; $('reset-go').disabled = false;
+    const id = $('login-id').value.trim();
+    if (id.includes('@')) $('reset-email').value = id;
+    say('reset-msg', ''); say('login-msg', '');
+    $('login').hidden = true; $('reset').hidden = false;
+    setTimeout(() => $('reset-email').focus(), 50);
+  }
+  function closeReset(msg) {
+    $('reset').hidden = true; $('login').hidden = false;
+    say('login-msg', msg || '', msg ? 'good' : '');
+  }
+  function submitReset(e) {
+    e.preventDefault();
+    $('reset-go').disabled = true;
+    say('reset-msg', 'Contacting the server…', 'good');
+    dnReset(resetStep, $('reset-email').value, $('reset-code').value, $('reset-pw').value);
+  }
+  function dnResetResult(r) {
+    $('reset-go').disabled = false;
+    if (!r.ok) { say('reset-msg', r.error || 'That did not work.', 'bad'); return; }
+    if (r.step === 'send') {
+      resetStep = 'set';
+      $('reset-step2').hidden = false; $('reset-go').textContent = 'Set new password';
+      say('reset-msg', 'Check your email for the code.', 'good');
+      setTimeout(() => $('reset-code').focus(), 50);
+      return;
+    }
+    $('reset-code').value = ''; $('reset-pw').value = '';
+    $('login-id').value = r.email; $('login-pw').value = '';
+    closeReset(r.message || 'Password changed. Sign in.');
+    setTimeout(() => $('login-pw').focus(), 50);
   }
   function dnAuthResult(r) {
     const mode = pending || 'login';
@@ -410,13 +520,32 @@
   }
   function dnPlayResult(r) {
     if (r.serverIP) setServer(server.name, r.serverIP);
-    if (r.ok) { say('playmsg', 'Game started. Good hunting, Captain.', 'good'); return; }
+    if (r.ok) { say('playmsg', 'Game started. Good hunting, Captain.', 'good'); return; } // Play stays off while the game runs
     say('playmsg', r.error, 'bad');
     $('play').disabled = false;
-    if (r.cert) { say('certmsg', r.error); show('cert'); return; }
+    if (r.cert) { if (state.cert) showCert(state.cert); say('certmsg', r.error); show('cert'); return; }
     if (r.game) { openSettings(); $('gamepath').classList.add('missing'); say('gamemsg', r.error); return; }
+    if (r.gwogMod) { say('playmsg', ''); showGwog(r.gwogMod, () => afterCert(), true); return; }
     if (r.signIn) signOut();
   }
+  // The game has closed and the window is back (desktop only): Play works
+  // again, and the page shows the server as it is now.
+  function dnGameExited(r) {
+    r = r || {};
+    $('play').disabled = false;
+    // r.exitCrash (a non-zero exit after the game's clean shutdown) is not
+    // reported: the player saw a normal close (launcher_api_windows.go).
+    if (r.crashed) say('playmsg', 'Dreadnought closed unexpectedly' + (r.exitCode ? ' (exit code ' + r.exitCode + ')' : '') + '. "Game logs" in the menu opens its log folder.', 'bad');
+    else say('playmsg', 'Welcome back, Captain.', 'good');
+    dnNews();
+    dnPatchNotes();
+    if (typeof window.dnCheckUpdate === 'function') dnCheckUpdate();
+  }
+  // The tray icon's menu.
+  function dnTrayPlay() {
+    if ($('home').classList.contains('shown') && !$('settings').classList.contains('shown') && !$('play').disabled) play();
+  }
+  function dnTrayLogs(r) { if (r && !r.ok) say('playmsg', r.error, 'bad'); }
   function dnBrowserStarted() { say('playmsg', 'Dreadnought is starting. You can close this tab.', 'good'); }
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') closeSettings();
@@ -426,15 +555,22 @@
   // ---- certificate --------------------------------------------------------
   // server -> certificate -> sign-in -> home
   function next() {
-    if (state.servers && state.servers.unset) return show('server');
-    if (state.cert && !state.certLater) {
-      $('cert-name').textContent = state.cert.name || 'the server certificate';
-      $('cert-fp').textContent = state.cert.fingerprint;
-      return show('cert');
-    }
+    if (state.servers && state.servers.unset) return openServers();
+    if (state.cert && !state.certLater) return showCert(state.cert);
     if (state.signedIn) home(state.username); else show('signin');
   }
   function afterCert() { state.certLater = true; next(); }
+  const certOrigins = {
+    list: s => 'From the official server list: the right certificate for ' + s + '.',
+    server: s => 'Sent by ' + s + ' itself: compare it with the one its operator publishes.',
+  };
+  function showCert(c) {
+    $('cert-name').textContent = c.name || 'the server certificate';
+    $('cert-fp').textContent = c.fingerprint;
+    $('cert-origin').textContent = certOrigins[c.source] ? certOrigins[c.source](c.server || 'this server') : '';
+    say('certmsg', '');
+    show('cert');
+  }
   async function installCert() {
     $('cert-go').disabled = true;
     say('certmsg', 'Waiting for Windows…', 'good');
@@ -446,70 +582,112 @@
     setTimeout(next, 600);
   }
 
-  // ---- settings -----------------------------------------------------------
-  const gameSources = {
-    'Steam': 'Found in your Steam library',
-    'chosen': 'Chosen by you',
-    'launcher folder': "The launcher's own folder",
-    'dn-launcher.json': 'Set in dn-launcher.json',
-    'Linux launcher': 'Found by the Linux launcher',
-  };
-  function openSettings() { say('gamemsg', ''); $('settings').classList.add('shown'); }
-  function closeSettings() { $('settings').classList.remove('shown'); }
-  function showGame(g) {
-    g = g || {};
-    $('gamepath').textContent = g.path || 'Not found. Choose the folder where Dreadnought is installed.';
-    $('gamepath').classList.toggle('missing', !g.path);
-    $('gamesrc').textContent = g.path ? (gameSources[g.source] || '') : '';
-    $('autogame').hidden = g.source !== 'chosen';
+  // ---- gwog's Dreadnought Revival Patch -------------------------------------
+  // Asked at start, after a game folder change and on Play, until the player
+  // chooses. Keep is remembered: the launcher then turns the patch off while
+  // its games start (gwogmod_windows.go); Settings can still uninstall it.
+  let gwogNext = null, gwogPlay = false;
+  function showGwog(files, next, fromPlay) {
+    gwogNext = next; gwogPlay = !!fromPlay;
+    $('gwog-keep').textContent = fromPlay ? 'Keep and play' : 'Keep';
+    $('gwog-go').disabled = false;
+    say('gwogmsg', '');
+    closeSettings();
+    show('gwog');
   }
-  async function gameChanged(r, okText) {
-    if (r.ok) { showGame(r.game); say('playmsg', ''); say('gamemsg', okText, 'good'); loadSkin(); }
-    else if (r.error) say('gamemsg', r.error);
+  function afterGwog(play_) {
+    const next = gwogNext; gwogNext = null;
+    if (next) next();
+    if (play_ && gwogPlay && state.signedIn) setTimeout(play, 300);
   }
-  async function pickGame() { say('gamemsg', ''); gameChanged(await dnPickGame(), 'Saved.'); }
-  async function typedGameDir() { say('gamemsg', ''); gameChanged(await dnSetGameDir($('gamedir').value), 'Saved.'); }
-  async function autoGame() {
-    say('gamemsg', '');
-    const r = await dnAutoGame();
-    gameChanged(r, r.ok && r.game.path ? 'Using automatic detection.' : 'Not found automatically; choose the folder.');
+  async function removeGwog() {
+    $('gwog-go').disabled = true;
+    say('gwogmsg', 'Removing…', 'good');
+    const r = await dnRemoveGwogMod();
+    if (r.game) showGame(r.game);
+    if (!r.ok) { $('gwog-go').disabled = false; say('gwogmsg', r.error); say('gamemsg', r.error); return; }
+    if (!gwogNext) { say('gamemsg', r.steamVerify ? "Removed. To get the original Dreadnought launcher back, verify the game files in Steam." : 'Removed.', 'good'); return; }
+    say('gwogmsg', 'Uninstalled.', 'good');
+    setTimeout(() => {
+      afterGwog(false);
+      if (r.steamVerify) say('playmsg', "Removed. To get the original Dreadnought launcher back, verify the game files in Steam.", 'good');
+      else say('playmsg', 'Removed.', 'good');
+    }, 600);
   }
-  async function openLogs() {
-    const r = await dnOpenLogs();
-    if (r.ok) say('playmsg', 'Opened the game log folder.', 'good');
-    else say('playmsg', r.error, 'bad');
+  function removeGwogFromSettings() {
+    if (!confirm("Uninstall gwog's Dreadnought Revival Patch?")) return;
+    gwogNext = null;
+    removeGwog();
   }
-  async function setOpt(name, box) {
-    if (!(await dnSetOption(name, box.checked))) { box.checked = !box.checked; say('gamemsg', 'Could not save the option.'); }
+  async function keepGwog() {
+    const r = await dnKeepGwogMod();
+    if (!r.ok) { say('gwogmsg', r.error); return; }
+    if (r.game) showGame(r.game);
+    afterGwog(true);
   }
 
-  // ---- servers and skins ----------------------------------------------------
+  // ---- server picker ------------------------------------------------------
   let serverBusy = false, caId = '';
+  const listSources = { online: 'Server list downloaded just now.', cached: 'Server list from the last download (GitHub could not be reached).', 'built-in': "Server list built into this launcher (GitHub could not be reached)." };
   function renderServers() {
-    const box = $('srv-list');
-    box.textContent = '';
-    for (const s of (state.servers || { list: [] }).list) {
+    const info = state.servers || { list: [] };
+    const list = $('srv-list');
+    list.textContent = '';
+    for (const s of info.list) {
       const b = document.createElement('button');
-      b.className = 'srv' + (s.selected ? ' sel' : '');
-      const n = document.createElement('span'); n.textContent = s.name;
-      const a = document.createElement('small'); a.textContent = s.address && s.address !== s.name ? s.address : '';
-      b.append(n, a);
+      b.className = 'srv' + (s.selected ? ' on' : '');
+      const n = document.createElement('span'); n.className = 'n'; n.textContent = s.name; b.append(n);
+      const d = document.createElement('span'); d.className = 'd';
+      d.textContent = [s.description, s.address && s.address !== s.name ? s.address : ''].filter(Boolean).join('  \u00b7  ');
+      if (d.textContent) b.append(d);
       if (s.kind === 'custom') {
         const x = document.createElement('span'); x.className = 'x'; x.textContent = '\u2715';
         x.onclick = async e => {
           e.stopPropagation();
-          if (confirm('Remove ' + s.name + '?')) dnServerResult(await dnRemoveServer(s.id));
+          if (!confirm('Remove ' + s.name + '?')) return;
+          const r = await dnRemoveServer(s.id);
+          if (r.ok && !s.selected) { state = Object.assign(r, { setupDone: state.setupDone, certLater: state.certLater }); renderServers(); }
+          else dnServerResult(r);
         };
         b.append(x);
       }
-      b.onclick = () => { if (!s.selected && !serverBusy) { serverBusy = true; say('srv-msg', '…', 'good'); dnUseServer(s.id); } };
-      box.append(b);
+      b.onclick = () => { if (!s.selected && !serverBusy) useServer(s.id); };
+      list.append(b);
     }
+    for (const el of document.querySelectorAll('.srvname')) el.textContent = info.current || '';
+    $('srv-back').hidden = !!info.unset;
+    $('srv-source').textContent = listSources[info.source] || '';
+  }
+  function openServers() { closeSettings(); say('srvmsg', ''); renderServers(); show('servers'); }
+  function serverBack() { next(); }
+  function useServer(id) { serverBusy = true; say('srvmsg', 'Connecting…', 'good'); dnUseServer(id); }
+  function dnServerResult(r) {
+    serverBusy = false;
+    if (!r.ok && r.needs_ca) {
+      caId = r.id;
+      $('ca-name').textContent = r.name || '';
+      say('srvmsg', '');
+      closeSettings();
+      show('ca');
+      return say('ca-msg', r.error, 'bad');
+    }
+    if (!r.ok) { say('srvmsg', r.error || 'Could not switch server.', 'bad'); return; }
+    say('srvmsg', ''); say('ca-msg', '');
+    $('ca-text').value = ''; $('srv-addr').value = '';
+    state = Object.assign(r, { setupDone: state.setupDone });
+    renderServers();
+    server = { name: '', ip: '' };
+    setServer(r.server, r.serverIP);
+    showGame(r.game);
+    $('name').textContent = r.signedIn ? r.username : '';
+    $('login-id').value = r.signedIn ? '' : r.identifier || '';
+    reloadNews();
+    next();
   }
   function addServer(input) {
     if (serverBusy || !$(input).value.trim()) return;
     serverBusy = true;
-    say('srv-msg', '…', 'good'); say('sv-msg', '…', 'good');
+    say('srvmsg', 'Connecting…', 'good');
     dnAddServer('', $(input).value);
   }
   function caFile(input) {
@@ -531,28 +709,121 @@
     say('ca-msg', '…', 'good');
     dnSetServerCA(caId, text);
   }
-  function dnServerResult(r) {
-    serverBusy = false;
-    if (!r.ok && r.needs_ca) {
-      caId = r.id;
-      $('ca-name').textContent = r.name || '';
-      say('srv-msg', ''); say('sv-msg', '');
-      closeSettings();
-      show('ca');
-      return say('ca-msg', r.error, 'bad');
-    }
-    if (!r.ok) { say('sv-msg', r.error || 'Failed', 'bad'); return say('srv-msg', r.error || 'Failed', 'bad'); }
-    say('sv-msg', ''); say('ca-msg', ''); say('srv-msg', '');
-    $('ca-text').value = ''; $('srv-addr').value = ''; $('sv-addr').value = '';
-    state = Object.assign(r, { setupDone: state.setupDone });
-    server = { name: '', ip: '' };
-    setServer(r.server, r.serverIP);
-    showGame(r.game);
-    renderServers();
-    if (!state.signedIn || !$('settings').classList.contains('shown')) { closeSettings(); next(); }
-    else $('name').textContent = state.username;
-    reloadNews();
+
+  // ---- launcher updates (update_windows.go) --------------------------------
+  let updateInfo = null;
+  function dnUpdateResult(r) {
+    if (!r || !r.available) return;
+    updateInfo = r;
+    const u = $('update');
+    u.className = '';
+    u.textContent = 'LAUNCHER v' + r.version + ' AVAILABLE';
+    const b = document.createElement('button');
+    b.className = 'linkbtn';
+    b.textContent = r.inPlace ? 'Update' : 'Download';
+    b.onclick = () => {
+      if (!r.inPlace) { openURL(r.page); return; }
+      b.disabled = true;
+      u.firstChild.textContent = 'UPDATING TO v' + r.version + '…';
+      dnApplyUpdate();
+    };
+    u.append(b);
+    u.hidden = false;
   }
+  function dnUpdateApplied(r) {
+    const u = $('update');
+    if (r.ok) {
+      u.textContent = window.dnBrowser ? 'UPDATED -- THE NEW LAUNCHER OPENS IN A NEW TAB' : 'UPDATED -- RESTARTING…';
+      return;
+    }
+    u.className = 'bad';
+    u.textContent = (r.error || 'The update failed.') + ' ';
+    if (updateInfo && updateInfo.page) {
+      const b = document.createElement('button');
+      b.className = 'linkbtn'; b.textContent = 'Download';
+      b.onclick = () => openURL(updateInfo.page);
+      u.append(b);
+    }
+  }
+
+  // ---- certificates: the 30-day clean-up and the list in Settings ---------
+  function note(text) {
+    $('note').textContent = text;
+    clearTimeout(note.t);
+    note.t = setTimeout(() => { $('note').textContent = ''; }, 12000);
+  }
+  async function cleanCerts() {
+    if (typeof window.dnCleanCerts !== 'function') return;
+    let r;
+    try { r = await dnCleanCerts(); } catch (e) { return; }
+    if (r && r.removed && r.removed.length)
+      note('Removed the certificate of ' + r.removed.join(', ') + ': not used for 30 days.');
+  }
+  async function showCerts() {
+    const box = $('certlist');
+    box.textContent = '';
+    let list = [];
+    try { list = await dnCerts(); } catch (e) { /* none to show */ }
+    if (!list.length) { box.textContent = 'None installed by this launcher.'; return; }
+    for (const c of list) {
+      const row = document.createElement('div'); row.className = 'row';
+      const t = document.createElement('span');
+      t.textContent = (c.server || c.name) + '  \u00b7  last used ' + c.lastUsed + (c.current ? '  \u00b7  in use' : '');
+      t.title = c.name + ' ' + c.sha256;
+      const b = document.createElement('button'); b.className = 'linkbtn'; b.textContent = 'Remove';
+      b.onclick = async () => {
+        const r = await dnRemoveCert(c.sha256);
+        if (!r.ok) { say('gamemsg', r.error); return; }
+        say('gamemsg', 'Removed.', 'good');
+        showCerts();
+      };
+      row.append(t, b);
+      box.append(row);
+    }
+  }
+
+  // ---- settings -----------------------------------------------------------
+  const gameSources = {
+    'Steam': 'Found in your Steam library',
+    'chosen': 'Chosen by you',
+    'launcher folder': "The launcher's own folder",
+    'dn-launcher.json': 'Set in dn-launcher.json',
+    'Linux launcher': 'Found by the Linux launcher',
+  };
+  function openSettings() { say('gamemsg', ''); showCerts(); $('settings').classList.add('shown'); }
+  function closeSettings() { $('settings').classList.remove('shown'); }
+  function showGame(g) {
+    g = g || {};
+    $('gamepath').textContent = g.path || 'Not found. Choose the folder where Dreadnought is installed.';
+    $('gamepath').classList.toggle('missing', !g.path);
+    $('gamesrc').textContent = g.path ? (gameSources[g.source] || '') : '';
+    $('autogame').hidden = g.source !== 'chosen';
+    $('gwog-row').hidden = !(g.gwogMod && g.gwogMod.length && g.gwogKept);
+  }
+  async function gameChanged(r, okText) {
+    if (r.ok) {
+      showGame(r.game); say('playmsg', ''); say('gamemsg', okText, 'good');
+      if (r.game && r.game.gwogMod && r.game.gwogMod.length && !r.game.gwogKept) showGwog(r.game.gwogMod, () => afterCert());
+    }
+    else if (r.error) say('gamemsg', r.error);
+  }
+  async function pickGame() { say('gamemsg', ''); gameChanged(await dnPickGame(), 'Saved.'); }
+  async function typedGameDir() { say('gamemsg', ''); gameChanged(await dnSetGameDir($('gamedir').value), 'Saved.'); }
+  async function autoGame() {
+    say('gamemsg', '');
+    const r = await dnAutoGame();
+    gameChanged(r, r.ok && r.game.path ? 'Using automatic detection.' : 'Not found automatically; choose the folder.');
+  }
+  async function openLogs() {
+    const r = await dnOpenLogs();
+    if (r.ok) say('playmsg', 'Opened the game log folder.', 'good');
+    else say('playmsg', r.error, 'bad');
+  }
+  async function setOpt(name, box) {
+    if (!(await dnSetOption(name, box.checked))) { box.checked = !box.checked; say('gamemsg', 'Could not save the option.'); }
+  }
+
+  // ---- skins ----------------------------------------------------------------
   async function setSkin(name) {
     if (!(await dnSetSkin(name))) { $('skin').value = state.skin; say('gamemsg', 'Could not save the skin.'); }
   }
@@ -563,8 +834,8 @@
     const text = server.ip && server.ip !== server.name ? server.name + '  \u00b7  ' + server.ip : server.name;
     $('where').textContent = text ? 'SERVER  ' + text : '';
     $('serverline').textContent = server.ip && server.ip !== server.name
-      ? server.name + ' \u2192 ' + server.ip + ' (looked up when the launcher starts and again on Play)'
-      : server.name;
+      ? server.name + ' \u2192 ' + server.ip : server.name;
+    $('serverline').title = 'Looked up when the launcher starts and again on Play';
     $('status').title = text;
   }
   function setStatus(kind, text) {
@@ -624,10 +895,16 @@
       return;
     }
     const all = r.tiles || [];
-    for (const t of all.filter(t => (t.section_size || 'full') !== 'half')) {
+    const full = all.filter(t => (t.section_size || 'full') !== 'half');
+    // The patch notes go in the first text tile (the server's "Welcome to the
+    // Private Server"); a server without one gets a tile of their own, first.
+    let notesAt = full.findIndex(t => !t.background_image_url && !t.url);
+    if (notesAt < 0) { full.unshift({ title: 'Patch notes' }); notesAt = 0; }
+    full.forEach((t, k) => {
       const el = document.createElement('div');
       el.className = 'tile' + (t.url ? ' link' : '');
-      if (t.background_image_url) el.style.backgroundImage = 'url("' + String(t.background_image_url).replace(/["\\]/g, '') + '")';
+      if (k === notesAt) { el.classList.add('notes'); el.append(notesBody(t)); }
+      else if (t.background_image_url) el.style.backgroundImage = 'url("' + String(t.background_image_url).replace(/["\\]/g, '') + '")';
       else if (t.body) {
         const body = document.createElement('div'); body.className = 'body';
         const h = document.createElement('h2'); h.textContent = t.title || '';
@@ -648,10 +925,10 @@
       }
       if (t.url) el.onclick = () => openURL(t.url);
       tiles.append(el);
-      const d = document.createElement('b'); const k = dots.children.length;
+      const d = document.createElement('b');
       d.onclick = () => { showSlide(k); restart(); };
       dots.append(d);
-    }
+    });
     if (dots.children.length < 2) dots.textContent = '';
     for (const t of all.filter(t => t.section_size === 'half')) {
       const h = document.createElement('h1'); h.textContent = t.title || '';
@@ -662,26 +939,75 @@
     showSlide(0);
     restart();
   }
+  // The patch notes' box and its "All notes" link: made once, so the news
+  // (which rebuilds the tiles) and the patch notes can arrive in either order.
+  const notesBox = document.createElement('div'); notesBox.id = 'notes';
+  const notesAll = document.createElement('button'); notesAll.className = 'linkbtn'; notesAll.hidden = true; notesAll.textContent = 'All notes';
+  function notesBody(t) {
+    const body = document.createElement('div'); body.className = 'body';
+    const h = document.createElement('h2'); h.textContent = t.title || '';
+    body.append(h);
+    if (t.body) { const p = document.createElement('p'); p.textContent = t.body; body.append(p); }
+    if (t.title !== 'Patch notes') {
+      const sub = document.createElement('h4'); sub.textContent = 'Patch notes'; sub.append(notesAll); body.append(sub);
+    } else h.append(notesAll);
+    body.append(notesBox);
+    return body;
+  }
+  function dnPatchNotesResult(r) {
+    const box = notesBox; box.textContent = '';
+    if (r.patreon) {
+      $('patreon').hidden = false;
+      $('patreon').onclick = () => openURL(r.patreon);
+    }
+    if (r.link) { notesAll.hidden = false; notesAll.onclick = () => openURL(r.link); }
+    const notes = r.notes || [];
+    if (!notes.length) {
+      const p = document.createElement('p'); p.textContent = 'Patch notes could not be loaded.'; box.append(p);
+      return;
+    }
+    for (const n of notes) {
+      const el = document.createElement('div'); el.className = 'note';
+      // The feed's titles are "Patch notes <date>": under the panel's own
+      // heading the date says it.
+      const h = document.createElement('h2'); h.textContent = n.date || n.title || '';
+      if (n.link) { h.className = 'link'; h.onclick = () => openURL(n.link); }
+      el.append(h, safeHTML(n.html || ''));
+      box.append(el);
+    }
+  }
+  // Slides turn by themselves, but not away from the patch notes while the
+  // pointer is on them (someone reading).
   function restart() {
     clearInterval(timer);
-    if ($('tiles').children.length > 1) timer = setInterval(() => showSlide(slide + 1), 6000);
+    if ($('tiles').children.length > 1) timer = setInterval(() => { if (!$('carousel').matches(':hover') || !$('tiles').children[slide].classList.contains('notes')) showSlide(slide + 1); }, 6000);
   }
 
   // ---- start --------------------------------------------------------------
   (async () => {
-    loadSkin();
     const s = state = await dnInit();
     setServer(s.server, s.serverIP);
+    if (s.version) $('version').textContent = '  \u00b7  LAUNCHER ' + (s.version === 'dev' ? 'dev build' : 'v' + s.version);
     showGame(s.game);
     // The browser version can also take a typed path (the folder dialog it
     // opens may appear behind the browser).
     if (window.dnBrowser) $('gamedir-row').hidden = false;
     $('opt-logWindow').checked = !!s.logWindow;
     $('opt-verboseLog').checked = !!s.verboseLog;
+    $('opt-logUpload').checked = !!s.logUpload;
+    $('opt-closeOnPlay').checked = !!s.closeOnPlay;
+    $('opt-trayMinimize').checked = !!s.trayMinimize;
     if (s.signedIn) $('name').textContent = s.username;
+    else if (s.identifier) $('login-id').value = s.identifier;
     renderServers();
     for (const k of s.skins || []) $('skin').add(new Option(k[0].toUpperCase() + k.slice(1), k, false, k === s.skin));
-    next();
+    if (s.servers && s.servers.unset) openServers();
+    else if (s.game && s.game.gwogMod && s.game.gwogMod.length && !s.game.gwogKept) showGwog(s.game.gwogMod, next);
+    else next();
     dnNews();
+    dnPatchNotes();
+    // After the window is up: Windows' removal question belongs to it.
+    setTimeout(cleanCerts, 1500);
+    if (typeof window.dnCheckUpdate === 'function') dnCheckUpdate();
   })();
 </script>

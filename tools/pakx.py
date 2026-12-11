@@ -60,6 +60,11 @@ def read(pak, e):
 def main():
     d, pat = sys.argv[1], re.compile(sys.argv[2], re.I)
     outdir = sys.argv[3] if len(sys.argv) > 3 else None
+    if outdir and outdir.startswith('-'):
+        # "--list" once extracted 592 MB into a directory named --list
+        if outdir not in ('--list', '-l'):
+            sys.exit(f'pakx: unknown option {outdir}; usage: pakx.py <paks-dir> <regex> [outdir]')
+        outdir = None
     for p in sorted(glob.glob(os.path.join(d, '*.pak'))):
         data = open(p, 'rb')
         for f, mount, name, e in index(p):

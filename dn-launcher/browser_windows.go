@@ -15,6 +15,12 @@ package main
 // per-run key in a custom header: a custom header forces a CORS preflight that
 // this server never answers, so no other web page open in the browser can
 // drive the launcher.
+//
+// And every request must name this server in its Host header (loopbackHost).
+// Without that a web site could use DNS rebinding -- its own name re-pointed
+// at 127.0.0.1 -- to load the page as same-origin, read the key out of it and
+// call the API (audit 2026-11-17; SetGameDir with a network share and Play
+// would have started a program of the site's choosing).
 
 import (
 	"context"
@@ -56,9 +62,16 @@ const browserBridgeJS = `<script>
   window.dnUseServer = (id) => { dnCall('useServer', [id]).then(dnServerResult, e => dnServerResult({ ok: false, error: String(e) })); };
   window.dnAddServer = (n, a) => { dnCall('addServer', [n, a]).then(dnServerResult, e => dnServerResult({ ok: false, error: String(e) })); };
   window.dnSetServerCA = (id, t) => { dnCall('setServerCA', [id, t]).then(dnServerResult, e => dnServerResult({ ok: false, needs_ca: true, id, error: String(e) })); };
-  window.dnAssets = () => dnCall('assets');
   window.dnOpenURL = (url) => dnCall('openURL', [url]);
-  window.dnSubmit = (m, u, i, p) => { dnCall('submit', [m, u, i, p]).then(dnAuthResult, e => dnAuthResult({ ok: false, error: String(e) })); };
+  window.dnRemoveGwogMod = () => dnCall('removeGwogMod');
+  window.dnKeepGwogMod = () => dnCall('keepGwogMod');
+  window.dnCleanCerts = () => dnCall('cleanCerts');
+  window.dnCerts = () => dnCall('certs');
+  window.dnRemoveCert = (h) => dnCall('removeCert', [h]);
+  window.dnSubmit = (m, u, i, p, r) => { dnCall('submit', [m, u, i, p, !!r]).then(dnAuthResult, e => dnAuthResult({ ok: false, error: String(e) })); };
+  window.dnReset = (s, e, c, p) => { dnCall('reset', [s, e, c, p]).then(dnResetResult, x => dnResetResult({ ok: false, step: s, error: String(x) })); };
+  window.dnCheckUpdate = () => { dnCall('checkUpdate').then(dnUpdateResult, () => {}); };
+  window.dnApplyUpdate = () => { dnCall('applyUpdate').then(dnUpdateApplied, e => dnUpdateApplied({ ok: false, error: String(e) })); };
   window.dnNews = () => { dnCall('news').then(dnNewsResult, e => dnNewsResult({ online: false, error: String(e) })); };
   window.dnMedia = (n) => dnCall('media', [n]);
   window.dnBackgrounds = () => dnCall('backgrounds');
@@ -71,6 +84,7 @@ const browserBridgeJS = `<script>
   };
   window.dnArtBase = () => dnCall('artBase');
   window.dnSetSkin = async (n) => { const ok = await dnCall('setSkin', [n]); if (ok) location.reload(); return ok; };
+  window.dnPatchNotes = () => { dnCall('patchNotes').then(dnPatchNotesResult, e => dnPatchNotesResult({ error: String(e) })); };
   window.dnPlay = () => {
     dnCall('play').then(r => {
       dnPlayResult(r);
@@ -120,6 +134,7 @@ func runBrowserLauncher(exeDir string, cfg Config) error {
 	var mu sync.Mutex
 	var lastSeen time.Time // zero until the page first loads
 
+	boundPort := listener.Addr().(*net.TCPAddr).Port
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -178,15 +193,38 @@ func runBrowserLauncher(exeDir string, cfg Config) error {
 			api.SignOut()
 			out = true
 		case "submit":
-			out = api.Submit(str(0), str(1), str(2), str(3))
+			out = api.Submit(str(0), str(1), str(2), str(3), boolean(4))
+		case "reset":
+			out = api.PasswordReset(str(0), str(1), str(2), str(3))
+		case "removeGwogMod":
+			out = api.RemoveGwogMod()
+		case "keepGwogMod":
+			out = api.KeepGwogMod()
 		case "news":
 			out = api.News()
+		case "patchNotes":
+			out = api.PatchNotes()
+		case "checkUpdate":
+			out = api.CheckUpdate()
+		case "applyUpdate":
+			res := api.ApplyUpdate()
+			if res["ok"] == true {
+				// The new launcher opens its own page; this one goes.
+				time.AfterFunc(3*time.Second, finish)
+			}
+			out = res
 		case "openLogs":
 			out = api.OpenLogs()
-		case "assets":
-			out = api.Assets()
 		case "openURL":
 			out = api.OpenURL(str(0))
+		case "cleanCerts":
+			out = api.CleanCerts()
+		case "certs":
+			out = api.Certs()
+		case "removeCert":
+			out = api.RemoveCert(str(0))
+		case "useServer":
+			out = api.UseServer(str(0))
 		case "play":
 			res := api.Play()
 			if res["ok"] == true {
@@ -200,8 +238,6 @@ func runBrowserLauncher(exeDir string, cfg Config) error {
 			out = api.OpenHostGuide()
 		case "removeServer":
 			out = api.RemoveServer(str(0))
-		case "useServer":
-			out = api.UseServer(str(0))
 		case "addServer":
 			out = api.AddServer(str(0), str(1))
 		case "setServerCA":
@@ -233,7 +269,14 @@ func runBrowserLauncher(exeDir string, cfg Config) error {
 		_ = json.NewEncoder(w).Encode(out)
 	})
 
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !loopbackHost(r.Host, boundPort) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	server := &http.Server{Handler: guarded, ReadHeaderTimeout: 10 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -241,7 +284,7 @@ func runBrowserLauncher(exeDir string, cfg Config) error {
 		}
 	}()
 
-	address := fmt.Sprintf("http://127.0.0.1:%d/", listener.Addr().(*net.TCPAddr).Port)
+	address := fmt.Sprintf("http://127.0.0.1:%d/", boundPort)
 	fmt.Printf("[*] Launcher page: %s\n", address)
 	fmt.Println("    (open it yourself if no browser appears; this window can stay open)")
 	openBrowser(address)
@@ -271,4 +314,19 @@ wait:
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
 	return runErr
+}
+
+// loopbackHost reports whether a request's Host header names this server:
+// 127.0.0.1, localhost or [::1] with its port. Anything else is a page
+// reaching it under another name (DNS rebinding).
+func loopbackHost(host string, port int) bool {
+	h, p, err := net.SplitHostPort(host)
+	if err != nil || p != fmt.Sprint(port) {
+		return false
+	}
+	switch strings.ToLower(h) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
 }

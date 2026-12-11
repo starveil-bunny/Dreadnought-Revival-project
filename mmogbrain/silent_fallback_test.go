@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 )
 
 // A default that cannot be told apart from a real value in the log is not a
@@ -75,7 +75,7 @@ func TestCatalogShelfPriceEqualsDerivedTillPrice(t *testing.T) {
 		if !derived {
 			continue // reported by TestEveryCatalogItemHasADerivedPrice
 		}
-		if seed.priceAmount != price {
+		if campaignShelfPrice(seed) != price { // a running sale: its campaign price
 			t.Errorf("item %d: store advertises %d, purchase charges %d",
 				seed.itemID, seed.priceAmount, price)
 		}

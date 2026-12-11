@@ -1,7 +1,7 @@
 package main
 
 import (
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 )
 
 // Every documented bundle resolves its heroes from the client's data, is
@@ -70,7 +70,13 @@ func TestBundlesAreVirtualCurrencyCatalogOffers(t *testing.T) {
 			t.Errorf("bundle %s is in the item catalog too", seed.displayName)
 		}
 	}
-	listing := gatewayBootstrapPayload("", "currency_catalog_virtual", true)["entities"].([]any)
+	// The credit packs share the catalog (credit_packs.go).
+	var listing []any
+	for _, e := range gatewayBootstrapPayload("", "currency_catalog_virtual", true)["entities"].([]any) {
+		if e.(map[string]any)["entity_type"] == "bundle" {
+			listing = append(listing, e)
+		}
+	}
 	if len(listing) != len(marketBundles) {
 		t.Fatalf("%d bundle offers, want %d", len(listing), len(marketBundles))
 	}
@@ -86,8 +92,10 @@ func TestBundlesAreVirtualCurrencyCatalogOffers(t *testing.T) {
 		if id, err := strconv.ParseInt(offer["entity_id"].(string), 10, 32); err != nil || id <= 0 {
 			t.Errorf("bundle offer id %v does not fit an int32", offer["entity_id"])
 		}
-		if _, ok := offer["currency"].([]any); !ok {
-			t.Errorf("bundle offer %v lacks its currency array", offer["external_id"])
+		// Never empty: the CREDIT PACKS tile list reads element 0 of it
+		// unchecked (gatewayMarketEntity; the 2026-11-23 Market crash).
+		if cur, ok := offer["currency"].([]any); !ok || len(cur) == 0 {
+			t.Errorf("bundle offer %v: currency %v, want a non-empty array", offer["external_id"], offer["currency"])
 		}
 		// The bundle converter takes the contents from items[].external_id.
 		if items, _ := offer["items"].([]any); len(items) == 0 {
@@ -157,7 +165,7 @@ func TestBuyingABundleGrantsItsContents(t *testing.T) {
 // Prices from the documented store: coatings 350 GP, heroes by tier, and the
 // GP-to-credits rate 1:105.
 func TestDocumentedMarketPrices(t *testing.T) {
-	for _, v := range vanityCatalogSeeds(map[int32]struct{}{}) {
+	for _, v := range vanityCatalogSeeds(map[int32]struct{}{}, nil) {
 		if (v.itemID>>24)&0xff == 22 {
 			if v.priceAmount != coatingPrice {
 				t.Errorf("coating %d costs %d, want %d", v.itemID, v.priceAmount, coatingPrice)

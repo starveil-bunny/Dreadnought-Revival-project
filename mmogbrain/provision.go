@@ -10,9 +10,9 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/db"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/handlers"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/db"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/handlers"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 )
 
 // provision-test-account: give an existing account everything, for testing.

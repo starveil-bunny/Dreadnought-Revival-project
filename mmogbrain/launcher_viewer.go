@@ -32,7 +32,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 )
 
 func launcherViewerEnabled() bool { return os.Getenv("DN_LAUNCHER_VIEWER") == "1" }

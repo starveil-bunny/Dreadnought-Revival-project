@@ -164,7 +164,7 @@ func TestHelpFilterAndFile(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, "chat"), 0o755)
 	os.WriteFile(filepath.Join(dir, "chat", "help.txt"), []byte("// note\nHi\n/bunny -- b\n[admin]\n/nuke -- n\n"), 0o644)
 	t.Setenv("DN_ADMINS", "4d26d94bc4ba49f98f655c15b1ec1d27")
-	if out, _ := handleChatCommand("x", "dreadnought.global", "/help"); out != "Hi\n/bunny -- b" {
+	if out, _ := handleChatCommand("x", "dreadnought.global", "/help"); !strings.HasPrefix(out, "Hi\n/bunny -- b\n/pvp-only") || strings.Contains(out, "/nuke") {
 		t.Fatalf("player help %q", out)
 	}
 	if out, _ := handleChatCommand("4d26d94bc4ba49f98f655c15b1ec1d27", "dreadnought.global", "/help nuke"); out != "/nuke -- n" {

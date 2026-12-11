@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -31,7 +32,27 @@ type launcherSettings struct {
 	// LogoCustom the custom gradient's colours, "#rrggbb,#rrggbb[,...]".
 	LogoFx     string `json:"logo_fx,omitempty"`
 	LogoCustom string `json:"logo_custom,omitempty"`
-	// Server is the server picked in the window (savedServer.id; empty =
+	// CloseOnPlay closes the launcher once the game has started (how it
+	// worked before v1.0.7). Off: the window hides and comes back when the
+	// game closes (desktop_windows.go).
+	CloseOnPlay bool `json:"close_on_play,omitempty"`
+	// TrayMinimize sends the window to the notification area instead of the
+	// taskbar when it is minimized (tray_windows.go).
+	TrayMinimize bool `json:"tray_minimize,omitempty"`
+	// NoLogUpload turns off sending the game log after a session
+	// (logupload_windows.go) and the crash reports (crashupload_windows.go);
+	// sending is on by default.
+	NoLogUpload bool `json:"no_log_upload,omitempty"`
+	// LogUploaded is the time stamp (Unix seconds) of the last DreadGame.log
+	// sent, so a log is sent once.
+	LogUploaded int64 `json:"log_uploaded,omitempty"`
+	// CrashesSent are the names of the last crash report folders sent (or
+	// passed over), so each is sent once (crashupload_windows.go).
+	CrashesSent []string `json:"crashes_sent,omitempty"`
+	// ExitCrashSent is when (Unix seconds) the last crash-on-exit or
+	// next-Play crash report was sent: those are sent once a week at most.
+	ExitCrashSent int64 `json:"exit_crash_sent,omitempty"`
+	// Server is the server picked in the window (serverChoice.id; empty =
 	// the default) and Servers the ones the player added (servers_windows.go).
 	Server  string        `json:"server,omitempty"`
 	Servers []savedServer `json:"servers,omitempty"`
@@ -39,6 +60,12 @@ type launcherSettings struct {
 	SetupDone bool `json:"setup_done"`
 	// Skin is the launcher page (skins_windows.go); empty = the default.
 	Skin string `json:"skin,omitempty"`
+	// Certs are the server certificates in the Trusted Root store the
+	// launcher knows of, with when each was last used (certs_windows.go).
+	Certs []certRecord `json:"certs,omitempty"`
+	// GwogKeep: the player keeps gwog's patch; it is turned off while this
+	// launcher's games start (gwogmod_windows.go).
+	GwogKeep bool `json:"gwog_keep,omitempty"`
 }
 
 func settingsPath() string {
@@ -73,12 +100,40 @@ func loadSettings() launcherSettings {
 	return s
 }
 
+// settingsMu serialises every change to settings.json. Several goroutines
+// change it -- the log upload's marker, certificate records from the news and
+// Play, options and the server switch from the window -- and each change is a
+// read, an edit and a write: without the lock one could write back a copy read
+// before another's write, and that change was lost (audit 2026-11-17).
+var settingsMu sync.Mutex
+
+// updateSettings applies change to settings.json under settingsMu. change
+// returns false to leave the file as it is.
+func updateSettings(change func(s *launcherSettings) bool) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	s := loadSettings()
+	if !change(&s) {
+		return nil
+	}
+	return saveSettings(s)
+}
+
+// saveSettings writes settings.json through a temporary file, so a crash or a
+// full disk mid-write leaves the old file instead of a cut-off one (which
+// loadSettings would read as no settings at all: the game folder, the server
+// choice and the certificate records gone). Callers hold settingsMu.
 func saveSettings(s launcherSettings) error {
 	if err := os.MkdirAll(filepath.Dir(settingsPath()), 0o700); err != nil {
 		return err
 	}
 	data, _ := json.MarshalIndent(s, "", "  ")
-	return os.WriteFile(settingsPath(), data, 0o600)
+	tmp := settingsPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, settingsPath())
 }
 
 // gameBinaryIn finds the game executable in dir, accepting the install root
@@ -96,11 +151,11 @@ func gameBinaryIn(dir string) string {
 		"Win64",
 		"",
 	} {
-		for _, exe := range []string{"DreadGame-Win64-Shipping-patched.exe", "DreadGame-Win64-Shipping.exe"} {
-			p := filepath.Join(dir, sub, exe)
-			if _, err := os.Stat(p); err == nil {
-				return p
-			}
+		// Only the game's own executable. A "-patched.exe" beside it used to
+		// win; REMOVED 2026-11-17: the client is not patched (operator).
+		p := filepath.Join(dir, sub, "DreadGame-Win64-Shipping.exe")
+		if _, err := os.Stat(p); err == nil {
+			return p
 		}
 	}
 	return ""

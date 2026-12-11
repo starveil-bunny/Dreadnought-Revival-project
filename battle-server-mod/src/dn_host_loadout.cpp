@@ -207,8 +207,8 @@ static uintptr_t g_base = 0;
 // CORRECTED 2026-09-24: the second argument is the PAWN, not the PlayerState
 // (the null branch logs "Trying to teleport into level a null YPawn!", and the
 // caller passes an IsA-checked element of an array of pawns). This function is
-// no longer hooked; see the DISPROVED note above OFF_HIGHEST_FLEET and
-// HookGetNetMode. The original analysis follows, kept as a record.
+// no longer hooked; see HookGetNetMode (the fleet-tier write this fed was
+// removed 2026-11-01). The original analysis follows, kept as a record.
 //
 // AYOrbitTransitionManager::TeleportPlayerIntoLevel(this, AYPlayerReplicationInfo*)
 //
@@ -779,7 +779,7 @@ static tFindLoadoutByID g_origFindLoadoutByID = nullptr;
 
 
 // ---------------------------------------------------------------------------
-// The player's own fit (dn_host_player_loadouts.txt)
+// The player's own fit
 //
 // Verified 2026-09-25 from the exe: a client tells the host only WHICH loadout
 // it picked (ServerPlayerClickedShipLoadout(FName id)), and the host cannot
@@ -946,8 +946,6 @@ static void LogRegionDiff(const void *base, const uint64_t *snap,
     Logf("appearance %s %s tail", when, what);
 }
 
-static bool PlayerLoadoutsEnabled();
-
 // One ?KEY=value option from the controller's connection login URL (e.g.
 // "DNPID=", "TEAM="), or false (the host's local player 256 has no connection).
 static bool UrlOptionForController(uint8_t *owner, const wchar_t *key, char *out, size_t outLen) {
@@ -1052,7 +1050,7 @@ struct FlownShips {
   char pid[80];
   char ids[512]; // comma-separated loadout ids
 };
-static FlownShips g_flown[64];
+static FlownShips g_flown[128];
 
 // The pid each controller had when its loadout was served. FIXED 2026-09-27:
 // the first live match (20:53 host) sent the eom stats and then reported
@@ -1064,7 +1062,7 @@ struct ControllerPID {
   void *pc;
   char pid[80];
 };
-static ControllerPID g_controllerPIDs[64];
+static ControllerPID g_controllerPIDs[128];
 
 static void RememberControllerPID(void *pc, const char *pid) {
   ControllerPID *slot = nullptr;
@@ -1153,6 +1151,10 @@ static const char *FlownShipsFor(const char *pid) {
 // HttpGetLoopbackRaw fetches pathAndQuery into buf and returns where the body
 // starts and how long it is. Binary-safe: the body may contain NULs (the
 // scoring table is a binary mmog document).
+// The HTTP status of the last HttpGetLoopbackRaw answer, 0 when mmogbrain
+// gave none (unreachable, timed out). Game thread only, like the buffers.
+static int g_httpLastStatus = 0;
+
 //
 // timeoutMs bounds every send/recv on the socket, so it is also how long the
 // *caller's thread* can be held when mmogbrain is slow, locked or restarting.
@@ -1166,6 +1168,7 @@ static bool HttpGetLoopbackRaw(const char *pathAndQuery, char *buf, int bufLen,
                                const char **bodyOut, int *bodyLenOut,
                                const char *postBody = nullptr, int postLen = 0,
                                int timeoutMs = 2000) {
+  g_httpLastStatus = 0;
   static bool s_wsa = false;
   if (!s_wsa) {
     WSADATA wd;
@@ -1216,7 +1219,10 @@ static bool HttpGetLoopbackRaw(const char *pathAndQuery, char *buf, int bufLen,
     total += got;
   closesocket(s);
   buf[total] = 0;
-  if (total < 12 || strncmp(buf, "HTTP/1.", 7) != 0 || strncmp(buf + 9, "200", 3) != 0)
+  if (total < 12 || strncmp(buf, "HTTP/1.", 7) != 0)
+    return false;
+  g_httpLastStatus = atoi(buf + 9);
+  if (g_httpLastStatus != 200)
     return false;
   const char *b = strstr(buf, "\r\n\r\n");
   if (!b)
@@ -1268,16 +1274,19 @@ static int ParseInts(const char *csv, int32_t *out, int maxN) {
 
 static bool SwitchOn(const char *envName, const char *markerFile); // first use is in here
 
-static bool RegisterPlayerLoadout(void *mgr, void **id, const char *idText) {
-  if (!PlayerLoadoutsEnabled() || !idText) {
-    static bool s_offLogged = false;
-    if (!s_offLogged) {
-      s_offLogged = true; // once, or every miss spams -- the switch is static
-      Logf("player loadouts switch is OFF and a loadout lookup missed; the "
-           "player's fit cannot be served");
-    }
+static bool MatchIDFromCommandLine(char *out, size_t outLen);
+
+// refused (optional): set when mmogbrain answered 403 -- the ship is the
+// player's but of a tier this match's fleet does not hold (a Recruit match
+// is tiers I-II; the stock client offers only the match fleet's ships, so
+// only a changed client asks). The caller then registers NO precast either:
+// the default precast of that same ship is what the fallback would spawn.
+// A 404 or no answer keeps the fallback, as before.
+static bool RegisterPlayerLoadout(void *mgr, void **id, const char *idText, bool *refused = nullptr) {
+  if (refused)
+    *refused = false;
+  if (!idText)
     return false;
-  }
   char pid[80];
   if (!PlayerPIDForManagerRobust(mgr, pid, sizeof(pid))) {
     // VERIFIED LIVE 2026-10-05 18:48 match: this exit used to be silent, so a
@@ -1289,9 +1298,19 @@ static bool RegisterPlayerLoadout(void *mgr, void **id, const char *idText) {
     return false;
   }
 
-  char path[512], body[4096];
-  _snprintf_s(path, sizeof(path), _TRUNCATE, "/battle/loadout?pid=%s&id=%s", pid, idText);
+  char path[512], body[4096], match[96];
+  if (MatchIDFromCommandLine(match, sizeof(match)))
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "/battle/loadout?pid=%s&id=%s&match=%s", pid, idText, match);
+  else
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "/battle/loadout?pid=%s&id=%s", pid, idText);
   if (!HttpGetLoopback(path, body, sizeof(body))) {
+    if (g_httpLastStatus == 403) {
+      Logf("player loadout: %s for %s -- REFUSED by mmogbrain (tier not allowed in this match's fleet); no ship registered",
+           idText, pid);
+      if (refused)
+        *refused = true;
+      return false;
+    }
     Logf("player loadout: %s for %s -- mmogbrain has no record (or unreachable); falling back to the default precast",
          idText, pid);
     return false;
@@ -1484,13 +1503,15 @@ static void *__fastcall HookFindLoadoutByID(void *mgr, void **id,
   // Order matters: the client picks by the precast's name, so the player's
   // own fit must be registered before any default precast could shadow it.
   void *retry = nullptr;
-  if (RegisterPlayerLoadout(mgr, id, wantText))
+  bool refused = false;
+  if (RegisterPlayerLoadout(mgr, id, wantText, &refused))
     retry = g_origFindLoadoutByID(mgr, id, 0);
   // Otherwise that ship's default precast, on demand...
-  if (!retry && RegisterPrecastOnDemand(mgr, wantText))
+  if (!retry && !refused && RegisterPrecastOnDemand(mgr, wantText))
     retry = g_origFindLoadoutByID(mgr, id, 0);
-  // ...and the original four-T1 set as the last resort.
-  if (!retry) {
+  // ...and the original four-T1 set as the last resort. Neither for a ship
+  // mmogbrain refused: the lookup stays a miss, as for an id nobody has.
+  if (!retry && !refused) {
     RegisterPrecastLoadouts(mgr);
     retry = g_origFindLoadoutByID(mgr, id, 0);
   }
@@ -1815,7 +1836,6 @@ static void SpawnJoiningPlayer(void *params) {
 
 // Team sync (on unless dn_host_no_team_sync.txt / DN_HOST_NO_TEAM_SYNC=1),
 // see PlayersTick.
-static bool g_teamSyncArmed = false;
 
 // Havoc event trace (on in Havoc unless DN_HOST_NO_PE_TRACE=1 /
 // dn_host_no_pe_trace.txt). Logs every ProcessEvent on the PVE_HordeManager_BP
@@ -2166,7 +2186,7 @@ static int __fastcall HookGetNetMode(void *netDriver) {
 }
 
 // ---------------------------------------------------------------------------
-// AI in the proving ground (dn_host_bc_ai.txt)
+// AI in the proving ground
 //
 // Verified 2026-09-24 (disassembly + live memory of a BC host):
 //   - Every NPC spawn path ends in game-mode virtual 0x9D0 (0x3678F0), which
@@ -2187,19 +2207,17 @@ static int __fastcall HookGetNetMode(void *netDriver) {
 typedef void(__fastcall *tGameModeTimer)(void *gameMode);
 static tGameModeTimer g_origGameModeTimer = nullptr;
 
-static bool g_bcAIArmed = false;
 static void PlayersTick(uint8_t *gm);
 static void ClassTimeTick(uint8_t *gm);
+static void SpeedCheckTick(uint8_t *gm);
+static void NetStatsTick(uint8_t *gm);
 
-// Bots in every multiplayer mode (on; dn_host_bots_bc_only.txt /
-// DN_HOST_BOTS_BC_ONLY=1 limits them to the proving ground again). Added
-// 2026-09-28 at the operator's request. The spawner only fills a team from the
+// Bots in every multiplayer mode. Added 2026-09-28 at the operator's request. The spawner only fills a team from the
 // mode's own bot list (gm+0x968, count gm+0x970) up to its team size
 // (gm+0x97C); whether a PvP map loads such a list is NOT known yet -- the
 // once-per-game-mode log line below answers it for each mode.
 #define OFF_GM_NPC_COUNT 0x970
 #define OFF_GM_TEAM_SIZE 0x97C
-static bool g_botsBCOnly = false;
 static int g_botTier = 0; // /host bottier N (1-5), 0 = the game's own tier rules
 // Legendary matches roll bots T4-5; T4 ships are a good bit weaker than T5 and
 // players rarely fly T4 there, so by default a Legendary match's bots are all
@@ -2395,6 +2413,7 @@ static void TeTick(uint8_t *gm, uint8_t *gs);
 static bool TeOneLifeOn();
 static void ReportFarAway(uint8_t *pawn, const char *what);
 static void NpcAiStartTick(uint8_t *gm);
+static void BotTuneTick(uint8_t *gm);
 
 static bool ClassChainContains(UObjectMin *obj, const char *needle);
 static bool ClassChainIs(UObjectMin *obj, const char *name);
@@ -2429,7 +2448,15 @@ static void ShowAIOnMinimap(uint8_t *gm) {
 static void TeRoundsTick(uint8_t *gm);
 static void TeOnShipKilled(void *gameMode, void *victimCtrl, int victimClass);
 static void TeFixLeader(uint8_t *gm);
-static bool TeRoundsOn();
+static bool HostIsTE();
+static bool TeSpawnsEnabled();
+static void InstallTeHooks(); // after the Team Elimination section
+static void InstallEscalationHooks(); // after the Escalation section
+static void InstallNetStatsHook(); // after the net stats section
+static bool HostIsEscalation();
+static bool ActorLocation(void *actor, float out[3]);
+static void EscalationTick(uint8_t *gm);
+static void EscOnShipKilled(void *victimCtrl, void *victimPawn);
 
 static void __fastcall HookGameModeTimer(void *gameMode) {
   uint8_t *gm = (uint8_t *)gameMode;
@@ -2438,7 +2465,7 @@ static void __fastcall HookGameModeTimer(void *gameMode) {
     ShowAIOnMinimap(gm);
   } __except (EXCEPTION_EXECUTE_HANDLER) {
   }
-  if (g_bcAIArmed && IsReadable(gm + OFF_GM_ENABLE_SPAWN_AI, 1) &&
+  if (IsReadable(gm + OFF_GM_ENABLE_SPAWN_AI, 1) &&
       IsReadable(gm + OFF_GM_GAMESTATE, sizeof(void *))) {
     uint8_t *gs = *(uint8_t **)(gm + OFF_GM_GAMESTATE);
     if (gs && IsReadable(gs + OFF_GS_GAME_MODE_TYPE, 1)) {
@@ -2446,10 +2473,9 @@ static void __fastcall HookGameModeTimer(void *gameMode) {
       static void *s_reported = nullptr;
       if (s_reported != gameMode && IsReadable(gm + OFF_GM_TEAM_SIZE, 4)) {
         s_reported = gameMode;
-        Logf("bots: game mode %p type %d: bot list %d entries, team size %d%s",
+        Logf("bots: game mode %p type %d: bot list %d entries, team size %d",
              gameMode, type, *(int32_t *)(gm + OFF_GM_NPC_COUNT),
-             *(int32_t *)(gm + OFF_GM_TEAM_SIZE),
-             (type == YGMT_BOOTCAMP || !g_botsBCOnly) ? "" : " (bots limited to the proving ground)");
+             *(int32_t *)(gm + OFF_GM_TEAM_SIZE));
         // m_showAISpawnDebug (+0x98D, reflection): the bot ship chooser 0x371B50
         // logs its class/tier picks only when set. dn_host_ai_spawn_debug.txt.
         if (SwitchOn("DN_HOST_AI_SPAWN_DEBUG", "dn_host_ai_spawn_debug.txt") && IsReadable(gm + 0x98D, 1))
@@ -2641,8 +2667,7 @@ static void __fastcall HookGameModeTimer(void *gameMode) {
         gm[OFF_GM_ENABLE_SPAWN_AI] = 0;
         Logf("bots: FFA match %p -- m_enableSpawnAI -> 0, no bots", gameMode);
       }
-      if ((g_ffaGm != gameMode || CustomShips(gameMode)) && gm[OFF_GM_ENABLE_SPAWN_AI] == 0 && s_teStopped != gameMode && !s_pve &&
-          (type == YGMT_BOOTCAMP || !g_botsBCOnly)) {
+      if ((g_ffaGm != gameMode || CustomShips(gameMode)) && gm[OFF_GM_ENABLE_SPAWN_AI] == 0 && s_teStopped != gameMode && !s_pve) {
         gm[OFF_GM_ENABLE_SPAWN_AI] = 1;
         Logf("bots: game mode %p (type %d) m_enableSpawnAI 0 -> 1. The game fills "
              "both teams when the pre-match countdown reaches 50 s%s.",
@@ -2689,7 +2714,9 @@ static void __fastcall HookGameModeTimer(void *gameMode) {
   static const Sec secs[] = {{"onslaught", OnslaughtCreepTick}, {"havoc", HavocDirectorTick},
                              {"te-rounds", TeRoundsTick},  {"escort", EscortDirectorTick},    {"commands", CommandsTick},
                              {"conquest", ConquestTick},        {"npc-ai", NpcAiStartTick},
-                             {"players", PlayersTick},          {"class-time", ClassTimeTick}};
+                             {"bot-tune", BotTuneTick},        {"players", PlayersTick},          {"escalation", EscalationTick},
+                             {"class-time", ClassTimeTick},     {"speed-check", SpeedCheckTick},
+                             {"net-stats", NetStatsTick}};
   g_vqWhere = 5;
   for (const Sec &x : secs) {
     double a = NowMs();
@@ -2706,8 +2733,7 @@ static void __fastcall HookGameModeTimer(void *gameMode) {
 }
 
 // ---------------------------------------------------------------------------
-// Onslaught match points (on by default; dn_host_no_onslaught_points.txt /
-// DN_HOST_NO_ONSLAUGHT_POINTS=1 turns it off)
+// Onslaught match points
 //
 // Operator report 2026-10-07: "the game should finish if 1 of the teams reaches
 // 300 points but now it finishes at around 248 points".
@@ -2759,6 +2785,8 @@ static void __fastcall HookGameModeTimer(void *gameMode) {
 #define ONS_KILL_LIMIT_OFF 1000000
 #define OFF_GS_WINNING_TEAM_FINAL 0x56B // GameState final match result (0 while playing)
 #define OFF_PAWN_IS_AI_TARGET 0x950 // YPawn: what vtable +0x7E0 returns
+#define OFF_GS_MATCH_RUNNING 0x569 // m_isMatchStarted (same value defined again with the AI start below)
+#define OFF_GS_MATCH_OVER 0x56A
 #ifndef OFF_USTRUCT_SUPER
 #define OFF_USTRUCT_SUPER 0x30
 #endif
@@ -2769,9 +2797,6 @@ static tTdmKilled g_origTdmKilled = nullptr;
 static void BossKillShake(uint8_t *gm, void *pawn); // after CommandShake
 typedef void(__fastcall *tDetermineLeader)(void *gm);
 static tDetermineLeader g_origDetermineLeader = nullptr;
-// The Onslaught points rule's switch: its kill hook is also installed for Team
-// Elimination rounds, so it checks this before acting.
-static bool g_onsPointsOn = true;
 
 struct OnslaughtMatch {
   void *gm;
@@ -2859,7 +2884,7 @@ static bool SetLeaderByPoints(uint8_t *gs, int p1, int p2) {
 }
 
 // ---------------------------------------------------------------------------
-// Kill detail for daily contracts (on; dn_host_no_kill_detail.txt turns it off)
+// Kill detail for daily contracts
 //
 // mmogbrain counts the daily contracts (mmogbrain/daily_contracts.go), and
 // many count only some kills: "Destroy Enemy Corvettes" (the destroyed ship's
@@ -2880,13 +2905,6 @@ static KillLog g_killLogs[64] = {};
 static SRWLOCK g_killLogLock = SRWLOCK_INIT;
 
 static bool SwitchOn(const char *envName, const char *markerFile);
-
-static bool KillDetailEnabled() {
-  static int s_on = -1;
-  if (s_on < 0)
-    s_on = SwitchOn("DN_HOST_NO_KILL_DETAIL", "dn_host_no_kill_detail.txt") ? 0 : 1;
-  return s_on == 1;
-}
 
 static void RecordKill(void *killerCtrl, uint8_t victimClass) {
   uint8_t *kc = (uint8_t *)killerCtrl;
@@ -2966,12 +2984,9 @@ static void TakeClassTime(void *pri, char *out, size_t outLen) {
   ReleaseSRWLockExclusive(&g_classTimeLock);
 }
 
-// The player's kills as "victim.killer,..." into out; false when the kill
-// detail is off (mmogbrain then counts only the class-free contracts).
+// The player's kills as "victim.killer,..." into out.
 static bool TakeKillLog(void *pri, char *out, size_t outLen) {
   out[0] = 0;
-  if (!KillDetailEnabled())
-    return false;
   size_t o = 0;
   AcquireSRWLockExclusive(&g_killLogLock);
   for (auto &k : g_killLogs) {
@@ -2987,8 +3002,7 @@ static bool TakeKillLog(void *pri, char *out, size_t outLen) {
 }
 
 // ---------------------------------------------------------------------------
-// MVP and Man Of The Day ribbons (on; dn_host_no_eom_ribbons.txt /
-// DN_HOST_NO_EOM_RIBBONS=1 turns them off). Added 2026-10-15.
+// MVP and Man Of The Day ribbons. Added 2026-10-15.
 //
 // Both are end-of-match scoring events (EYScoringEventID ManOfTheDay 41, MVP
 // 42), and mmogbrain keeps every end-of-match event out of the host's table:
@@ -3005,18 +3019,12 @@ static bool TakeKillLog(void *pri, char *out, size_t outLen) {
 #define SCORING_EVENT_MAN_OF_THE_DAY 41
 #define SCORING_EVENT_MVP 42
 static void AddScoringEvent(void *pri, uint32_t event);
-static bool EomRibbonsEnabled() {
-  static int s_on = -1;
-  if (s_on < 0)
-    s_on = SwitchOn("DN_HOST_NO_EOM_RIBBONS", "dn_host_no_eom_ribbons.txt") ? 0 : 1;
-  return s_on == 1;
-}
 
 // The match-winning kill: killer's player state and team, if the killer is a
 // player.
 static void AwardManOfTheDay(void *killer, int winningTeam, const char *why) {
   uint8_t *kc = (uint8_t *)killer;
-  if (!EomRibbonsEnabled() || !kc || !IsReadable(kc + OFF_PC_PLAYER_STATE, 8))
+  if (!kc || !IsReadable(kc + OFF_PC_PLAYER_STATE, 8))
     return;
   uint8_t *pri = *(uint8_t **)(kc + OFF_PC_PLAYER_STATE);
   if (!IsReadable(pri, 0x941) || !ClassChainContains((UObjectMin *)pri, "YPlayerReplicationInfo"))
@@ -3081,12 +3089,24 @@ static void ViewerRecordKill(void *killer, void *victimCtrl, void *victimPawn) {
   g_vKillSeq = seq;
 }
 
+static void CeresOnShipKilled(void *victimPawn);
+
 static void __fastcall HookTdmKilled(void *gameMode, void *killer, void *victimCtrl,
                                      void *victimPawn, void *damageType) {
   uint8_t *gm = (uint8_t *)gameMode;
   uint8_t *gs = nullptr;
   __try {
-    gs = g_onsPointsOn ? InvasionGameState(gm) : nullptr;
+    CeresOnShipKilled(victimPawn); // before the original: the pawn is still whole
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("ceres: EXCEPTION ending a collector's buffs");
+  }
+  __try {
+    EscOnShipKilled(victimCtrl, victimPawn);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("escalation: EXCEPTION resetting a destroyed ship's level");
+  }
+  __try {
+    gs = InvasionGameState(gm);
     if (gs) {
       if (g_ons.gm != gameMode) {
         memset(&g_ons, 0, sizeof(g_ons));
@@ -3146,9 +3166,15 @@ static void __fastcall HookTdmKilled(void *gameMode, void *killer, void *victimC
   } __except (EXCEPTION_EXECUTE_HANDLER) {
   }
   int victimClass = -1;
-  if (KillDetailEnabled() && killer && killer != victimCtrl && victimPawn &&
+  if (killer && killer != victimCtrl && victimPawn &&
       IsReadable((uint8_t *)victimPawn + OFF_PAWN_SHIP_CLASS, 1))
     victimClass = ((uint8_t *)victimPawn)[OFF_PAWN_SHIP_CLASS];
+  // Onslaught: a kill before the match has started (GameState +0x569 still 0)
+  // scores nothing. The original Killed (0x375F30) checks only +0x56A (match
+  // over), so it would count it.
+  bool preMatch = gs && IsReadable(gs + OFF_GS_MATCH_RUNNING, 2) && !gs[OFF_GS_MATCH_RUNNING];
+  if (preMatch)
+    victimClass = -1; // no contract / kill-detail record either
   // Man Of The Day, TDM family: the original call ends the match when a
   // team's kills reach the game mode's m_killsForWinning (+0x9DC, via
   // 0x3685C0). Lifted to ONS_KILL_LIMIT_OFF in Onslaught, so it never fires
@@ -3156,7 +3182,7 @@ static void __fastcall HookTdmKilled(void *gameMode, void *killer, void *victimC
   int32_t limit = 0, before1 = 0, before2 = 0;
   uint8_t *tdmGS = nullptr;
   __try {
-    if (EomRibbonsEnabled() && killer && killer != victimCtrl && IsReadable(gm + OFF_GM_KILLS_FOR_WINNING, 4) &&
+    if (killer && killer != victimCtrl && IsReadable(gm + OFF_GM_KILLS_FOR_WINNING, 4) &&
         IsReadable(gm + OFF_GM_GAMESTATE, 8)) {
       tdmGS = *(uint8_t **)(gm + OFF_GM_GAMESTATE);
       limit = *(int32_t *)(gm + OFF_GM_KILLS_FOR_WINNING);
@@ -3204,8 +3230,14 @@ static void __fastcall HookTdmKilled(void *gameMode, void *killer, void *victimC
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
   }
-  if (flagged)
-    ((uint8_t *)victimPawn)[OFF_PAWN_IS_AI_TARGET] = 0;
+  if (flagged) {
+    // The original may have destroyed the pawn (its memory stays until the
+    // GC runs, but it is not ours to assume); 2026-11-09.
+    __try {
+      ((uint8_t *)victimPawn)[OFF_PAWN_IS_AI_TARGET] = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+  }
   __try {
     TeOnShipKilled(gameMode, victimCtrl, teVictimClass);
   } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3214,6 +3246,19 @@ static void __fastcall HookTdmKilled(void *gameMode, void *killer, void *victimC
 
   if (!gs)
     return;
+  if (preMatch) {
+    __try {
+      // Undo what the original just added (+1 per non-creep kill).
+      *(int32_t *)(gs + OFF_GS_KILLS_T1) = kills1;
+      *(int32_t *)(gs + OFF_GS_KILLS_T2) = kills2;
+      static int s_logged = 0;
+      if (s_logged++ < 20)
+        Logf("onslaught: %s killed BEFORE the match started -- not counted (points stay T1 %d T2 %d)",
+             ClassNameOf(victimPawn), OnslaughtPoints(gs, 1), OnslaughtPoints(gs, 2));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return;
+  }
   __try {
     int size = CreepSize(victimPawn);
     // The assault ship and command ship are not creeps (no vtable +0x7E0),
@@ -3294,7 +3339,7 @@ static void __fastcall HookDetermineLeader(void *gameMode) {
 }
 
 // ---------------------------------------------------------------------------
-// Onslaught AI ships (on; dn_host_no_onslaught_creeps.txt turns it off)
+// Onslaught AI ships
 //
 // Onslaught's fighters, assault ships and command ship never spawned: every
 // kill in a live Onslaught match was a bot (2026-10-07). Verified in the exe
@@ -3319,9 +3364,14 @@ static void __fastcall HookDetermineLeader(void *gameMode) {
 // So once a second, on an Onslaught host, this spawns the initial ships at the
 // InitialSpawn points, then keeps each team at its maximum: a missing ship is
 // respawned at a Spawn point once it has been missing for the respawn time.
-// GUESS: the first wave goes out 20 s after the match starts (the per-point
-// m_beginMatchSpawnDelay is read but its use is not traced); alive ships are
-// counted from GObjects (class + team, not pending kill).
+// The first wave goes out when the MATCH starts (GameState +0x569, set by
+// AYGameMode_Multiplayer::BeginBattle 0x367B30 via 0x367D50, after the pre-match
+// countdown and the orbit teleport), plus the spawn points' own
+// m_beginMatchSpawnDelay (+0x434; not set on any placed point, so the native
+// default). Until 2026-11-18 it went out 20 s after the first game-mode tick,
+// which is 50-120 s BEFORE the match starts: the fighters flew and died during
+// the lineup, and their kills counted. Alive ships are counted from GObjects
+// (class + team, not pending kill).
 #define RVA_SPAWN_CREEP 0x264B30
 #define RVA_COMBAT_SCENE_MANAGER 0x2529E0
 #define RVA_GS_FLEET_TYPE 0x396C50        // as GetAISpawnTier reads it
@@ -3329,6 +3379,7 @@ static void __fastcall HookDetermineLeader(void *gameMode) {
 #define OFF_CLASSPTR_CREEP_NAV 0x3E11A58       // YCreepNavigation UClass* (registration 0x6007C0)
 #define OFF_SPAWN_CLASS 0x428
 #define OFF_SPAWN_TEAM 0x430
+#define OFF_SPAWN_BEGIN_DELAY 0x434 // YCreepNavigationSpawn::m_beginMatchSpawnDelay (float, seconds)
 #define OFF_GM_ONS_SMALL_CLASS 0xA58
 #define OFF_GM_ONS_MID_CLASS 0xA68
 #define OFF_GM_ONS_BIG_CLASS 0xA78
@@ -3349,6 +3400,7 @@ struct OnsSpawnPoint {
 struct OnsCreepState {
   void *gm;
   DWORD firstSeen;
+  DWORD matchStartedAt; // first tick that saw GameState +0x569 (m_isMatchStarted); 0 until then
   bool firstWave;
   int nPoints;
   OnsSpawnPoint points[256];
@@ -3367,7 +3419,7 @@ static bool CustomNoCreeps(); // "creeps off" (custom modes)
 static bool OnslaughtCreepsEnabled() {
   if (CustomNoCreeps())
     return false;
-  return !SwitchOn("DN_HOST_NO_ONSLAUGHT_CREEPS", "dn_host_no_onslaught_creeps.txt");
+  return true;
 }
 
 static int SizeFromName(const char *n) {
@@ -3615,7 +3667,7 @@ typedef void(__fastcall *tActorVoidFn)(void *actor);
 // AddNPCSpawn UFunction) with the pawn class (+0x20), spawn point (+0x30) and
 // team (+0x38); then the instanced flag (+0x88 = 1, so the scene manager's own
 // tick never spawns the entry again) and the weak pawn (+0x8C), the
-// controller's scene index (+0xAAC) and +0xAB0 (= entry+0x10), behaviour state
+// controller's scene index (+0xAAC) and max ability tier +0xAB0 (= entry+0x10), behaviour state
 // YCSB_NONE (+0xA38), m_runBehaviourTree; then the ROUTE behaviour the
 // Blueprint itself asks for, through ReplaceNPCBehaviours (0x25FE80: stores
 // the behaviours, sets +0x780, NextBehaviour 0x28E340, register 0x254990).
@@ -3632,7 +3684,7 @@ typedef void(__fastcall *tActorVoidFn)(void *actor);
 #define RVA_SCENE_START_COMBAT 0x2681A0      // (sceneMgr, bool notifyLevelScript); no-op unless +0x444
 #define OFF_SCENE_COMBAT_NOT_STARTED 0x444   // byte; tick spawns nothing while set
 #define OFF_NPCSPAWN_TIME 0x00               // float world time the tick spawns the entry at
-#define OFF_NPCSPAWN_TYPE 0x10               // int, AddNPCSpawn's default 5; copied to ctrl +0xAB0
+#define OFF_NPCSPAWN_MAX_TIER 0x10           // int, AddNPCSpawn's default 5; the scene spawn copies it to ctrl +0xAB0
 #define OFF_NPCSPAWN_DATASET_ID 0x18          // FName: AddNPCSpawnByDataset's pawn id, resolved at spawn
 #define OFF_NPCSPAWN_PAWN_CLASS 0x20
 #define OFF_NPCSPAWN_SPAWN_POINT 0x30
@@ -3641,7 +3693,8 @@ typedef void(__fastcall *tActorVoidFn)(void *actor);
 #define OFF_NPCSPAWN_PAWN 0x8C               // TWeakObjectPtr<APawn>
 #define OFF_NPC_RUN_BEHAVIOUR_TREE 0x780
 #define OFF_NPC_SCENE_INDEX 0xAAC
-#define OFF_NPC_SCENE_TYPE 0xAB0
+#define OFF_NPC_MAX_TIER 0xAB0               // max ability tier: possess caps m_fireAbilities by it (0x2FF860)
+#define ONS_NPC_MAX_TIER 5                   // AddNPCSpawn's default, as above
 #define YCSB_ROUTE 16
 #define BEHAVIOUR_DATA_SIZE 0x28             // FYCombatSceneBehaviorData (0x702345)
 typedef int(__fastcall *tSceneAddNpcSpawn)(void *scene, void *spawn);
@@ -3671,7 +3724,7 @@ static int RegisterOnslaughtNPC(void *pawn, void *ctrl, void *cls, void *routeSt
   *(float *)(spawn + 0x9C) = -1.0f;
   *(int32_t *)(spawn + 0x8C) = -1; // weak pointers: index -1 = null
   *(int32_t *)(spawn + 0x94) = -1;
-  *(int32_t *)(spawn + OFF_NPCSPAWN_TYPE) = 5;
+  *(int32_t *)(spawn + OFF_NPCSPAWN_MAX_TIER) = ONS_NPC_MAX_TIER;
   *(void **)(spawn + OFF_NPCSPAWN_PAWN_CLASS) = cls;
   *(void **)(spawn + OFF_NPCSPAWN_SPAWN_POINT) = routeStart;
   spawn[OFF_NPCSPAWN_TEAM] = (uint8_t)team;
@@ -3686,7 +3739,7 @@ static int RegisterOnslaughtNPC(void *pawn, void *ctrl, void *cls, void *routeSt
   ((tWeakSet)(g_base + RVA_WEAK_PTR_SET))(entry + OFF_NPCSPAWN_PAWN, pawn);
   uint8_t *c = (uint8_t *)ctrl;
   *(int32_t *)(c + OFF_NPC_SCENE_INDEX) = id;
-  *(int32_t *)(c + OFF_NPC_SCENE_TYPE) = *(int32_t *)(entry + OFF_NPCSPAWN_TYPE);
+  *(int32_t *)(c + OFF_NPC_MAX_TIER) = *(int32_t *)(entry + OFF_NPCSPAWN_MAX_TIER);
   c[OFF_NPC_BEHAVIOUR_STATE] = YCSB_NONE;
   c[OFF_NPC_RUN_BEHAVIOUR_TREE] = 1;
   // The Blueprint's ROUTE, now, so the ship moves even if its BeginPlay found
@@ -3704,6 +3757,85 @@ static int RegisterOnslaughtNPC(void *pawn, void *ctrl, void *cls, void *routeSt
     ((tSceneReplaceBehaviours)(g_base + RVA_SCENE_REPLACE_NPC_BEHAVIOURS))(scene, id, &arr, 0);
   }
   return id;
+}
+
+// Diagnostic (2026-10-29): the command ship's controller logs ~1,450 "fail
+// ability index=0/2 : ability set to trigger inexistent pawn ability
+// index=-1" per match (VH_ONS_AITargetH_Behavior_YAICtrl_BP, host logs
+// 2026-10-28). Its m_fireAbilities (controller +0x860, count +0x868, 0xD0 per
+// entry: +0x08 pawn ability index, +0x10 ability class) lists the Interceptor,
+// Bomber and Fighter jet launchers and the armor buff. The controller's
+// possess (vtable +0x668, 0x295840) hands those classes to the pawn's ability
+// manager (pawn +0x888) through 0x259DC0 -- unless controller +0x4FC is set,
+// and 0x259DC0 itself only acts when the manager's owner (+0x160) has Role
+// (+0x148) 3. The manager's instances: +0xF8, count +0x100 (0x24F9A0).
+#define OFF_PAWN_ABILITY_MANAGER 0x888
+#define OFF_NPC_FIRE_ABILITIES 0x860
+#define NPC_FIRE_ABILITY_SIZE 0xD0
+static void LogNpcAbilities(const char *when, void *pawn, void *ctrl) {
+  __try {
+    uint8_t *p = (uint8_t *)pawn, *c = (uint8_t *)ctrl;
+    uint8_t *mgr = p ? *(uint8_t **)(p + OFF_PAWN_ABILITY_MANAGER) : nullptr;
+    uint8_t *owner = mgr ? *(uint8_t **)(mgr + 0x160) : nullptr;
+    char buf[640];
+    int n = 0;
+    if (mgr) {
+      int cnt = *(int32_t *)(mgr + 0x100);
+      void **inst = *(void ***)(mgr + 0xF8);
+      for (int i = 0; i < cnt && i < 8 && n < 300; ++i)
+        n += snprintf(buf + n, sizeof(buf) - n, "%s%s", i ? "," : "", inst && inst[i] ? ClassNameOf(inst[i]) : "null");
+    }
+    if (n == 0)
+      n = snprintf(buf, sizeof(buf), "none");
+    n += snprintf(buf + n, sizeof(buf) - n, " | fire list:");
+    int fc = c ? *(int32_t *)(c + OFF_NPC_FIRE_ABILITIES + 8) : 0;
+    uint8_t *fe = c ? *(uint8_t **)(c + OFF_NPC_FIRE_ABILITIES) : nullptr;
+    for (int i = 0; fe && i < fc && i < 8 && n < (int)sizeof(buf) - 80; ++i) {
+      uint8_t *e = fe + (size_t)i * NPC_FIRE_ABILITY_SIZE;
+      void *ac = *(void **)(e + 0x10);
+      const char *an = ac ? NameText(((UObjectMin *)ac)->Name) : nullptr;
+      n += snprintf(buf + n, sizeof(buf) - n, " [%d] %s -> %d", i, an ? an : "null", *(int32_t *)(e + 8));
+    }
+    Logf("onslaught abilities (%s): %s %p manager %p owner %p role %d, controller +0x4FC %d +0x710 %p; "
+         "pawn abilities %d: %s", when, ClassNameOf(pawn), pawn, mgr, owner,
+         owner ? owner[0x148] : -1, c ? c[0x4FC] : -1, c ? *(void **)(c + 0x710) : nullptr,
+         mgr ? *(int32_t *)(mgr + 0x100) : -1, buf);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("onslaught abilities (%s): EXCEPTION reading %p", when, pawn);
+  }
+}
+
+// Points each m_fireAbilities entry (+0x08) at the pawn ability of its own
+// class (+0x10). The fire code (0x2AA9D0) uses +0x08 as the pawn's ability
+// slot as it stands while controller +0x710 is null, as on these ships, and
+// the cooked values are slot 0 for all four command ship entries
+// (VH_ONS_AITargetH_Behavior_YAICtrl_BP) and -1 for the assault ship's
+// (..._AITargetM_Parent_...): every command ship entry would trigger the
+// Interceptor launcher, every assault ship entry nothing. Possess's own
+// lookup (0x288A10 over controller +0x870) only fills that list in the
+// data-asset case (+0x710 set). Returns how many entries got a slot.
+static int ResolveNpcFireAbilities(void *pawn, void *ctrl) {
+  uint8_t *mgr = *(uint8_t **)((uint8_t *)pawn + OFF_PAWN_ABILITY_MANAGER);
+  if (!mgr)
+    return 0;
+  int cnt = *(int32_t *)(mgr + 0x100);
+  void **inst = *(void ***)(mgr + 0xF8);
+  int fc = *(int32_t *)((uint8_t *)ctrl + OFF_NPC_FIRE_ABILITIES + 8);
+  uint8_t *fe = *(uint8_t **)((uint8_t *)ctrl + OFF_NPC_FIRE_ABILITIES);
+  int found = 0;
+  for (int i = 0; fe && i < fc; ++i) {
+    uint8_t *e = fe + (size_t)i * NPC_FIRE_ABILITY_SIZE;
+    void *ac = *(void **)(e + 0x10);
+    int slot = -1;
+    for (int k = 0; ac && inst && k < cnt; ++k)
+      if (inst[k] && ((UObjectMin *)inst[k])->Class == ac) {
+        slot = k;
+        break;
+      }
+    *(int32_t *)(e + 8) = slot;
+    found += slot >= 0;
+  }
+  return found;
 }
 
 // The NPC PlayerState the combat scene manager gives every NPC ship it spawns
@@ -3780,7 +3912,6 @@ static bool CallNamed(void *obj, const wchar_t *name, tParmFillNamed fill, void 
 static bool CallNamed(void *obj, const wchar_t *name, tParmFillNamed fill, void *ctx);
 static inline int HvcMax(int a, int b) { return a > b ? a : b; }
 static bool HavocIsEliminated(void *pc);
-#define OFF_PAWN_ABILITY_MANAGER 0x888 // AYPawn::m_abilityManager
 static const char *g_onsNextShip = nullptr;     // Havoc ShipId whose dataset abilities to install (/spawn)
 static bool g_spawnNoGameBot = false; // heralds, hunters: an AI pawn at a player start, never a TDM game bot
 static bool g_spawnHerald = false;    // heralds: never the /boss team-3 + wave-spot treatment (a Comet def would get it)
@@ -3880,6 +4011,20 @@ static void *SpawnOnslaughtAIShip(uint8_t *gm, void *cls, void *at, int team, bo
       ((tWeakSet)(g_base + RVA_WEAK_PTR_SET))((uint8_t *)ctrl + OFF_NPC_SPAWN_ACTOR, nav ? nav : at);
       ((uint8_t *)ctrl)[OFF_NPC_BEHAVIOUR_STATE] = YCSB_NONE;
       ((uint8_t *)ctrl)[OFF_NPC_RUN_BEHAVIOUR_TREE] = 1;
+      // The max ability tier, BEFORE possess, as the scene spawn writes it
+      // (0x26A0CD, then vtable +0x640). Possess (+0x668, 0x295840) gives the
+      // pawn its m_fireAbilities classes and then caps each entry's class by
+      // this tier (UYBlueprintLibrary::GetCappedByTierAbility 0x2FF860). At
+      // the controller's default 0 the cap asks for "T0" abilities, which do
+      // not exist (one does: AB_AS_Per_Tur_Off_Ability_T0_BP_C), so the
+      // entries' classes became null. The command ship then never found the
+      // pawn ability its entries name -- ~1,450 "fail ability index=0/2 :
+      // ability set to trigger inexistent pawn ability index=-1" per match --
+      // and never launched its Interceptors and Fighters (host logs
+      // 2026-10-28; smoke host 2026-10-29: the pawn itself does get the four
+      // abilities, the entries are what was emptied). Registration set the
+      // same value after possess, too late.
+      *(int32_t *)((uint8_t *)ctrl + OFF_NPC_MAX_TIER) = ONS_NPC_MAX_TIER;
     }
     // Dataset abilities (kept; the modules fix is FixNpcFireAbilities below).
     if (g_onsNextShip)
@@ -3887,6 +4032,14 @@ static void *SpawnOnslaughtAIShip(uint8_t *gm, void *cls, void *at, int team, bo
     void **cvt = *(void ***)ctrl;
     ((tPossess)cvt[VT_CONTROLLER_POSSESS / 8])(ctrl, pawn);
     ((tPossess)cvt[VT_CONTROLLER_POSSESS2 / 8])(ctrl, pawn);
+    if (isNpc) {
+      __try {
+        ResolveNpcFireAbilities(pawn, ctrl);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Logf("onslaught abilities: EXCEPTION resolving the fire list of %p", pawn);
+      }
+    }
+    LogNpcAbilities("after possess", pawn, ctrl);
     if (g_onsNextShip) {
       // (Not AbilitiesInitialized / InitializeTriggerAbilityDelegates: those
       // natives belong to YLEDLightingComponent and the YVimInstance HUD
@@ -4105,6 +4258,46 @@ static void OnsUnstick(int t, void *ship, DWORD now) {
   memcpy(s[t].at, ok ? to : me, 12);
 }
 
+// The creep manager's own population cap. AYCreepManager (the global at
+// exe+0x3E04CC0, getter 0x28D620, the one SpawnCreep 0x264BFE asks) is built
+// by its native constructor 0x275BA0 with m_maxCreepsPerTeam +0x3C0 = 8,
+// m_maxCreeps +0x3C8 = 16 (both teams together) and the cull switch +0x3CC = 1
+// (alt limits +0x3D4/+0x3D8 = 15/30 are what SpawnCreep's check 0x27D740 uses
+// while +0x420 is set). Nothing in this exe writes them again, and Onslaught's
+// own numbers (GameInfo_Onslaught_BP smallMax +0xA60 = 12 per team) never
+// reach the manager. Its tick (0x2A2AD0, block 0x2A2BBC-0x2A2CB6) counts the
+// managed ships that are not dead (pawn +0x4E8) and, above +0x3C8, picks the
+// one with the highest float +0x17C (strictly greater, so on a tie the first
+// in its list) and calls 0x28A700 on its controller. That starts a 2 s
+// self-destruct timer (+0x740 0.25 + +0x744 1.75 into +0x734); the
+// controller's tick (0x2A17C0 via 0x2A5DB0) then hands the ship a lethal
+// TakeDamage (0x2A1B97): killer none, plain DamageType, no enemy needed.
+// 12 + 12 fighters are 24 > 16, so eight were culled one per 2 s right after
+// the first wave, and every top-up respawn (the newest ship, so the highest
+// +0x17C, which reads the same 22.025 on all of a wave) was culled again 2 s
+// after it spawned. Smoke 2026-11-18, no players: 24 T1 fighter deaths per
+// minute, T2 none (the first wave is one list, T1 first, equal keys), every one
+// with killer none, ages 2.1/4.1/6.1.. s, then 2.007 s for respawns; live host
+// logs: ~2850 of ~3500 small-creep kill gaps exactly 2 s. The original server
+// must have sized the manager from the game mode; this does the same: the
+// per-team cap is the mode's small-creep maximum, the total is two teams of it.
+// Assault and command ships are not managed (SpawnActor path) and unaffected.
+#define RVA_CREEP_MANAGER 0x28D620
+#define OFF_CM_MAX_PER_TEAM 0x3C0
+#define OFF_CM_MAX_TOTAL 0x3C8
+static void FitCreepManager(int perTeam) {
+  uint8_t *m = (uint8_t *)((tGetSceneManager)(g_base + RVA_CREEP_MANAGER))();
+  if (!m || !IsReadable(m + OFF_CM_MAX_PER_TEAM, 0x10))
+    return;
+  int32_t *pt = (int32_t *)(m + OFF_CM_MAX_PER_TEAM), *tot = (int32_t *)(m + OFF_CM_MAX_TOTAL);
+  if (*pt == perTeam && *tot == 2 * perTeam)
+    return;
+  Logf("onslaught creeps: creep manager %p caps per team %d / total %d -> %d / %d (its own cull would destroy the "
+       "surplus ships)", m, *pt, *tot, perTeam, 2 * perTeam);
+  *pt = perTeam;
+  *tot = 2 * perTeam;
+}
+
 static void OnslaughtCreepTick(uint8_t *gm) {
   static int s_enabled = -1;
   if (s_enabled < 0)
@@ -4126,8 +4319,45 @@ static void OnslaughtCreepTick(uint8_t *gm) {
       return;
     if (IsReadable(gs + OFF_GS_WINNING_TEAM_FINAL, 1) && gs[OFF_GS_WINNING_TEAM_FINAL] != 0)
       return; // the match has a result
-    if (now - st.firstSeen < ONS_FIRST_WAVE_DELAY_MS)
+    // Smoke only (dn_host_onslaught_smoke.txt): start the match with nobody
+    // joined, as the Conquest and TE smoke switches do, so the AI of the
+    // ships spawned below starts (0x288AE0 runs only while the match does).
+    // 20 s after the first tick, as before.
+    static void *s_smoke = nullptr;
+    if (s_smoke != gm && !gs[OFF_GS_MATCH_RUNNING] && now - st.firstSeen >= ONS_FIRST_WAVE_DELAY_MS &&
+        SwitchOn("DN_HOST_ONSLAUGHT_SMOKE", "dn_host_onslaught_smoke.txt")) {
+      s_smoke = gm;
+      Logf("onslaught: SMOKE -- starting match %p with nobody joined", gm);
+      ((void(__fastcall *)(void *))(*(void ***)gm)[0x660 / 8])(gm);
+      ((void(__fastcall *)(void *, char))(g_base + 0x380F70))(gs, 1);
+    }
+    // Nothing spawns, and no kill counts, until the match has started: the
+    // players are in orbit (lineup / ship selection) during the pre-match
+    // countdown. The original's own NPC AI waits for the same flag
+    // (0x378DE0 / 0x288AE0, see NpcAiStartTick).
+    if (!IsReadable(gs + OFF_GS_MATCH_RUNNING, 2) || !gs[OFF_GS_MATCH_RUNNING] || gs[OFF_GS_MATCH_OVER])
       return;
+    if (!st.matchStartedAt) {
+      st.matchStartedAt = now;
+      // Fresh scores for the match: nothing before this point may have counted.
+      int zero[2] = {0, 0}, creepKills = 0;
+      if (g_ons.gm == gm) {
+        for (int t = 0; t < 2; ++t)
+          for (int k = 0; k < 3; ++k) {
+            creepKills += g_ons.creeps[t][k];
+            g_ons.creeps[t][k] = 0;
+          }
+      }
+      for (int i = 0; i < 6; ++i)
+        *(int32_t *)(gs + OFF_GS_ONS_CREEP_KILLS + 4 * i) = 0;
+      zero[0] = *(int32_t *)(gs + OFF_GS_KILLS_T1);
+      zero[1] = *(int32_t *)(gs + OFF_GS_KILLS_T2);
+      *(int32_t *)(gs + OFF_GS_KILLS_T1) = 0;
+      *(int32_t *)(gs + OFF_GS_KILLS_T2) = 0;
+      Logf("onslaught: match %p STARTED (GameState +0x569) %lu ms after the first game-mode tick; scores reset "
+           "(had %d creep kills, ship kills T1 %d T2 %d)", gm, (unsigned long)(now - st.firstSeen), creepKills,
+           zero[0], zero[1]);
+    }
     if (st.nPoints == 0 || now - st.lastScan > 30000) {
       st.lastScan = now;
       int before = st.nPoints;
@@ -4135,6 +4365,18 @@ static void OnslaughtCreepTick(uint8_t *gm) {
       if (st.nPoints != before)
         Logf("onslaught creeps: %d spawn points on this map", st.nPoints);
       if (st.nPoints == 0)
+        return;
+    }
+    if (!st.firstWave && st.nPoints > 0) {
+      // m_beginMatchSpawnDelay of the initial points (seconds, native default; 0 unless set).
+      float delay = 0.0f;
+      for (int i = 0; i < st.nPoints; ++i)
+        if (st.points[i].initial && IsReadable((uint8_t *)st.points[i].actor + OFF_SPAWN_BEGIN_DELAY, 4)) {
+          float d = *(float *)((uint8_t *)st.points[i].actor + OFF_SPAWN_BEGIN_DELAY);
+          if (d > delay && d <= 60.0f)
+            delay = d;
+        }
+      if (now - st.matchStartedAt < (DWORD)(delay * 1000.0f))
         return;
     }
     int maxN[3] = {*(int32_t *)(gm + 0xA60), *(int32_t *)(gm + 0xA70), *(int32_t *)(gm + 0xA90)};
@@ -4159,6 +4401,7 @@ static void OnslaughtCreepTick(uint8_t *gm) {
       }
     }
     auto capFor = [&](int t, int k) { return t != humanTeam && k < 2 ? maxN[k] * g_botsMult : maxN[k]; };
+    FitCreepManager(std::max(capFor(1, 0), capFor(2, 0)));
     int alive[2][3];
     CountOnslaughtCreeps(gm, gs, alive);
     static DWORD s_lastCountLog = 0;
@@ -4177,19 +4420,40 @@ static void OnslaughtCreepTick(uint8_t *gm) {
                "controller %p", big ? "command ship" : "assault ship", t + 1, ship,
                *(float *)(comp + 0x160), *(float *)(comp + 0x164), *(float *)(comp + 0x168), behaviour,
                ship[OFF_PAWN_STATE], ship[OFF_PAWN_IS_AI_TARGET], ship[OFF_SHIP_TEAM], ctrl);
-        if (big && comp)
+        if (big && comp) {
           __try { OnsUnstick(t, ship, now); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+          LogNpcAbilities("status", ship, ctrl);
+        }
       }
       LogTargetLists();
     }
     if (!st.firstWave) {
       st.firstWave = true;
-      Logf("onslaught creeps: first wave (max small %d / mid %d / big %d per team)", maxN[0], maxN[1], maxN[2]);
+      // The fighters all at once; the assault and command ships ONE per team,
+      // the rest through the top-up below at the mode's own interval (+0xA74,
+      // 8 s for assault ships). A map can have a single assault-ship point
+      // per team (Glacier: ONS_AITargetM_Spawn_T1/_T2), and with
+      // AllowCreepSpawnWhenColliding six ships were spawned there in the same
+      // 60 ms (host log 2026-12-02 22:13:53). The operator saw "3 assault
+      // ships stacked on my team"; that team's six stayed alive all match,
+      // while the enemy's, destroyed and respawned one by one every 8 s,
+      // looked fine -- so the stack is (inferred, not measured) ships spawned
+      // inside each other that never got free. Spawned one at a time, each
+      // clears the point first: on a smoke host (Glacier, 2026-12-02) the
+      // six came 8-9 s apart and the tracked one flew its route.
+      Logf("onslaught creeps: first wave (max small %d / mid %d / big %d per team; mid/big one per team now, "
+           "the rest every %d / %d s)", maxN[0], maxN[1], maxN[2], every[1], every[2]);
       for (int t = 1; t <= 2; ++t)
-        for (int k = 0; k < 3; ++k)
-          for (int n = alive[t - 1][k]; n < capFor(t, k); ++n)
+        for (int k = 0; k < 3; ++k) {
+          int cap = capFor(t, k);
+          int want = k == 0 ? cap : (alive[t - 1][k] < 1 && cap > 0 ? 1 : 0);
+          for (int n = k == 0 ? alive[t - 1][k] : 0; n < want; ++n)
             if (!SpawnOnslaughtCreep(gm, gs, t, k, true))
               break;
+          // the top-up's clock starts now, so the second one follows after
+          // the interval, not on the next tick
+          st.missingSince[t - 1][k] = now;
+        }
       return;
     }
     for (int t = 1; t <= 2; ++t)
@@ -4214,8 +4478,7 @@ static void OnslaughtCreepTick(uint8_t *gm) {
 }
 
 // ---------------------------------------------------------------------------
-// Conquest score (on; dn_host_no_conquest_score.txt / DN_HOST_NO_CONQUEST_SCORE=1
-// turns it off)
+// Conquest score
 //
 // No Conquest match on our hosts ever ended: all 10 TER host logs up to
 // 2026-10-08 ran until the reaper killed them (one 25 min), none reached
@@ -4256,14 +4519,38 @@ static void OnslaughtCreepTick(uint8_t *gm) {
 // every m_scoringTerritorySecuredUpdateTime seconds adds it to the team's
 // score; at m_scoreForWinning it sets the winner (+0x4E8) and calls EndMatch
 // (vtable +0x668), as the Onslaught rule does.
-// GUESS: a team's territory is its tiles in the capture-point map plus its
-// ships' claimed tiles; its percentage is its share of both teams' tiles
-// (see the tick) (pawn +0x858, see CountShipTiles); the original's own
-// team sum is not in this exe.
-// GUESS: the multiplier is applied when the designers set one (> 0), else 1;
-// the threshold is "a team must hold more than this % to score"; percentages
-// round to nearest. m_scoreUpdateInterval (9) is not used: the preview's 10 s
-// is the Territory mode's own field.
+//
+// WHICH map (corrected 2026-10-28, verified in the exe): the tick keeps FOUR
+// tile maps, all TMap<uint32 tile, {float T1, float T2}> with the layout above:
+//   +0x1EF8 the capture points' influence (0x3ACB60, rebuilt on every owner
+//           change through the capture point's vtable +0x5F0 = 0x536510 --
+//           but from each source's OWN team copy, which only 0x3A2610
+//           updates; corrected 2026-10-29, see SyncPointOwner),
+//   +0x1F48 the ships' claims (GatherShipTerritoryData, one ship per tick:
+//           a ship's tile counts only where no capture point already gives
+//           it to the ship's team or a stronger influence holds it -- the
+//           patch notes' "enemy ships ... negate a portion of their claim"),
+//   +0x1F98 the links (0x38FAB0 + 0x3944C0, when m_bAllowTerritoryLinking
+//           gs+0x1E2F -- 1 from the constructor; GameState_TER_BP sets
+//           m_linkingRangeMulti / m_linkingBonusRadiusMulti 1.5 and
+//           m_linkBreakingRadius 6000),
+//   +0x1EA8 the TERRITORY: once every ship has been gathered, 0x3AAB90 clears
+//           it, copies the point map in (0x38C030), adds each link tile that
+//           beats it, and adds the ship map (0x385670, source gs+0x1F48 at
+//           0x3AB15F). It keeps that until the next pass.
+// Until 2026-10-28 this counted the point map plus each ship's +0x858, which
+// misses every link tile, and took a team's percentage as its share of the
+// CLAIMED tiles (an operator choice, 2026-10-08, made when the whole-grid
+// share of those counts moved too slowly). The original is the whole grid:
+// the patch notes' "percentage of overall territory", and the HUD
+// (UI_TER_HUD_WBP) draws a neutral-area bar between the teams'
+// (m_neutralAreaScoreBarWidget), so the two need not add up to 100. (The
+// claimed-share alternative was removed 2026-11-01; it was never used live.)
+// GUESS: the multiplier is applied when the designers set one (> 0), else 1
+// (GameMode_TER_BP sets none, so the field reads 0: as a factor nobody would
+// ever score); the threshold is "a team must hold more than this % to score";
+// percentages round to nearest. m_scoreUpdateInterval (9) is not used: the
+// patch notes' 10 s is the Territory mode's own field.
 #define YGMT_TER 6                        // host log "type 6" on ?game=TER
 #define OFF_GM_TER_SCORE_FOR_WINNING 0x9F0
 #define OFF_GM_TER_SCORE_MULTIPLIER 0x9F4
@@ -4274,19 +4561,16 @@ static void OnslaughtCreepTick(uint8_t *gm) {
 #define OFF_GS_TER_SCORE_FOR_WINNING 0x1E10
 #define OFF_GS_TER_TERRITORY_T1 0x1E80
 #define OFF_GS_TER_TERRITORY_T2 0x1E84
-#define OFF_GS_TER_TILE_MAP 0x1EF8
+#define OFF_GS_TER_TILE_MAP 0x1EF8      // capture points' influence
+#define OFF_GS_TER_TERRITORY_MAP 0x1EA8 // points + links + ships: the territory
 #define OFF_GS_TER_VOLUME 0x2030
 #define OFF_TER_VOLUME_GRID 0x40C
 #define TER_TILE_ELEMENT 0x18
 
-static bool ConquestScoreEnabled() {
-  return !SwitchOn("DN_HOST_NO_CONQUEST_SCORE", "dn_host_no_conquest_score.txt");
-}
-
-// Tiles per team in the GameState's influence map; false if unreadable.
-static bool CountTerritoryTiles(uint8_t *gs, int *t1, int *t2, int *mapTiles) {
+// Tiles per team in one of the GameState's tile maps; false if unreadable.
+static bool CountTerritoryTiles(uint8_t *gs, int mapOff, int *t1, int *t2, int *mapTiles) {
   *t1 = *t2 = *mapTiles = 0;
-  uint8_t *map = gs + OFF_GS_TER_TILE_MAP;
+  uint8_t *map = gs + mapOff;
   uint8_t *data = *(uint8_t **)map;
   int num = *(int32_t *)(map + 0x08);
   int numFree = *(int32_t *)(map + 0x34);
@@ -4313,53 +4597,18 @@ static bool CountTerritoryTiles(uint8_t *gs, int *t1, int *t2, int *mapTiles) {
 
 struct ConquestMatch {
   void *gm;
-  DWORD lastScore, lastLog, lastPointScan;
+  DWORD lastScore, lastLog, lastPointScan, armedAt;
   bool ended, pointsReady;
-  uint8_t *cps[16];
-  int ncp;
+  int contributionTicks, contributionCalls, captureCalls;
+  uint8_t *cps[16]; // the capture points SetUpCapturePoints found
+  int numCps, ownerSyncs;
+  float bestPotential; // highest TerritoryContribution ratio seen (diagnostic)
 };
 static ConquestMatch g_ter = {};
 // The Territory scoring manager the mode scoring hook built for this match
 // (see SemCreateOwn), or null.
 static void *volatile g_terScoringMgr = nullptr;
 static void *volatile g_terScoringGm = nullptr;
-
-// TERRITORY HELD (TerritoryContribution, row 0x34). The Territory manager's
-// handler 0x416D30 (bound to its +0x670 delegate by its init 0x422980) reads
-// the player from a payload's weak pointer at +8, works out the share of
-// territory that player's ship holds (0x41FC80: pawn +0x854 over the area of
-// the ship class's influence circle, GameState +0x2020 radii / +0x2030 grid,
-// x the row's second value 0.75 per ally inside that circle) and awards when
-// it is over the row's first value (0.6).
-// Nothing in this exe broadcasts +0x670: like the territory score, the caller
-// was server-build code. GUESS: it ran on each score tick
-// (m_scoringTerritorySecuredUpdateTime, 10 s) for every player.
-#define RVA_TER_CONTRIBUTION_HANDLER 0x416D30
-typedef void(__fastcall *tTerHandler)(void *mgr, void *payload);
-static void AwardTerritoryContribution(uint8_t *gm, uint8_t *gs) {
-  void *mgr = g_terScoringMgr;
-  if (!mgr || g_terScoringGm != gm || SwitchOn("DN_HOST_NO_TER_CONTRIBUTION", "dn_host_no_ter_contribution.txt"))
-    return;
-  __try {
-    if (!IsReadable(gm + 0x740, 8) || *(void **)(gm + 0x740) != mgr || !IsReadable(gs + 0x470, 16))
-      return;
-    uint8_t **arr = *(uint8_t ***)(gs + 0x470); // AGameState::PlayerArray
-    int count = *(int32_t *)(gs + 0x478);
-    if (!arr || count <= 0 || count > 64 || !IsReadable(arr, count * 8))
-      return;
-    for (int i = 0; i < count; ++i) {
-      if (!arr[i])
-        continue;
-      alignas(16) uint8_t payload[0x20] = {};
-      ((tWeakSet)(g_base + RVA_WEAK_PTR_SET))(payload + 8, arr[i]);
-      ((tTerHandler)(g_base + RVA_TER_CONTRIBUTION_HANDLER))(mgr, payload);
-    }
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    static volatile LONG s_logged = 0;
-    if (InterlockedExchange(&s_logged, 1) == 0)
-      Logf("conquest: TERRITORY HELD awards: EXCEPTION (logged once)");
-  }
-}
 
 // The capture points (verified 2026-10-08 in the exe and MP_Gorge_Territory;
 // not yet verified live). Operator test 10:24: "no capture indicator, and I
@@ -4470,7 +4719,7 @@ static bool SetUpCapturePoints(uint8_t *gs) {
     }
   } else
     Logf("conquest: gs has no m_capturePoints property (%d)", cpOff);
-  g_ter.ncp = n;
+  g_ter.numCps = n;
   memcpy(g_ter.cps, cps, sizeof(uint8_t *) * n);
   static const uint32_t s_offs[] = {0x400, 0x401, 0x440, 0x450, 0x458, 0x459, 0x460, 0x478, 0x480, 0x494, 0x498,
                                     0x49C, 0x4A0, 0x4A1, 0x4A4, 0x4A8, 0x4AC, 0x4C4};
@@ -4478,6 +4727,132 @@ static bool SetUpCapturePoints(uint8_t *gs) {
     Logf("conquest: capture point field +0x%X = %s", o, PropNameAt((UObjectMin *)cps[0], o));
   Logf("conquest: %d capture points set up; influence sources %d, tile map %d tiles", n,
        *(int32_t *)(gs + 0x1FF0), *(int32_t *)(gs + OFF_GS_TER_TILE_MAP + 8));
+  return true;
+}
+
+// A captured point's territory
+//
+// Player reports 2026-10-29: the two capturable points "that should claim a
+// lot of map for your team still cannot be captured". They do flip (6 and 9
+// captures in the 07:33 and 00:04 Skybridge matches), but the point map never
+// changed: "points 33/33 of 66" from the first update to the last, in all 273
+// updates of both matches -- the two bases' tiles, and nothing for A or B,
+// whoever held them. Verified in the exe 2026-10-29:
+//   - Each influence source (gs+0x1FE8, 0x40-byte entries, count gs+0x1FF0)
+//     carries its OWN copy of the point's team at +0x00, written once by the
+//     setup 0x39F750 (A and B are neutral then, so they claim nothing). The
+//     tile map 0x3ACB60 reads only that copy.
+//   - The one function that updates it is GameState_TER vtable +0x838 =
+//     0x3A2610 (gs, EYTeam, station index, FString* letter, TArray<AController*>*
+//     capturers): it writes the team, rebuilds the map (0x3ACB60), and plays
+//     the voice lines -- "#Gamemode_TER_SecuredCP" for the capturers (matched
+//     by pawn +0x3F8), "#Gamemode_TER_Team/EnemySecuredCPAlpha/Beta/Charly"
+//     (0x3843B0, by the letter A/B/C) for every other ship. Nothing in this
+//     exe calls it (no direct caller; no vtable call reaches it): the server
+//     build's capture handler did.
+//   - A capture's own path (OnCaptured 0x55E0D0 -> the point's vtable +0x5F0
+//     = 0x536510) rebuilds the map from the stale copy, and tells the GameState
+//     only through the FIRST LOCAL player controller's CapturePointOwnerChanged
+//     (vtable +0x1008, an empty `ret` in YPlayerController) -- the client's
+//     minimap path, not the server's.
+// CORRECTED 2026-11-04: 0x3A2610 is the body of a UFunction,
+// YGameState_TER::OnCapturePointHasBeenCaptured (exec 0x7629E0, registered
+// with flags 0x24CC0 = Net | NetReliable | Native | Event | NetMulticast |
+// Public; params team byte +0, cpIdx int +4, capturePointName FString +8,
+// objectiveCompletedController TArray<AController*> +0x18, reflection
+// 0x8E5C90). So the server build MULTICAST it, and every client rebuilt its
+// own copy: calling the body on the host left the players' minimaps without
+// A/B territory (player report 2026-11-04, Gorge: "capturing A and B does not
+// give visibly marked team-color territory", while the host counted it). The
+// mod now sends the RPC through ProcessEvent and calls the body itself only if
+// the host's own copy did not change (a dedicated net mode multicasts without
+// running it locally).
+//
+// So after a capture this calls 0x3A2610 with the point's owner (+0x450),
+// station index (+0x3E4), m_UILetter (+0x3D0, FString) and the capturing
+// team's ships' controllers in range; and once a second any point whose copy
+// still disagrees (a neutralisation, or a path this does not hook) is synced
+// with no capturers. The links (+0x1F98, m_linkableCPs, built in the
+// GameState tick from the same entries) follow the copy too.
+#define OFF_GS_TER_SOURCES 0x1FE8 // TArray of 0x40-byte influence sources, count +0x1FF0
+#define TER_SOURCE_SIZE 0x40
+#define VT_GS_TER_CP_OWNER_CHANGED 0x838
+#define RVA_GS_TER_CP_OWNER_CHANGED 0x3A2610
+#define OFF_CP_UI_LETTER 0x3D0
+struct TArrayPtrMin {
+  void **data;
+  int32_t num, max;
+};
+typedef void(__fastcall *tGsCpOwnerChanged)(void *gs, uint32_t team, int32_t index, void *letter,
+                                            TArrayPtrMin *capturers);
+// ProcessEvent and FindFunctionChecked, as defined with the end-of-match
+// stats below (same values).
+#define RVA_FIND_FUNCTION_CHECKED_CP 0xD57C90
+#define VT_PROCESS_EVENT_CP 0x1A8
+typedef void *(__fastcall *tFindFunctionCheckedCp)(void *obj, uint64_t name);
+typedef void(__fastcall *tProcessEventVirtCp)(void *obj, void *fn, void *parms);
+
+// Sync one point's influence-source team with its owner. Returns true when it
+// called the GameState (the copy disagreed).
+static bool SyncPointOwner(uint8_t *gs, uint8_t *cp, void **capturers, int numCapturers, const char *why) {
+  if (!gs || !cp || !IsReadable(gs + OFF_GS_TER_SOURCES, 16) || !IsReadable(cp + OFF_CP_OWNER, 1) ||
+      !IsReadable(cp + OFF_CP_STATION_INDEX, 4) || !IsReadable(cp + OFF_CP_UI_LETTER, 16))
+    return false;
+  // Only a YGameState_TER has 0x3A2610 in that slot.
+  void **vt = *(void ***)gs;
+  if (!IsReadable(vt + VT_GS_TER_CP_OWNER_CHANGED / 8, 8) ||
+      vt[VT_GS_TER_CP_OWNER_CHANGED / 8] != (void *)(g_base + RVA_GS_TER_CP_OWNER_CHANGED))
+    return false;
+  uint8_t *src = *(uint8_t **)(gs + OFF_GS_TER_SOURCES);
+  int count = *(int32_t *)(gs + OFF_GS_TER_SOURCES + 8);
+  int idx = *(int32_t *)(cp + OFF_CP_STATION_INDEX);
+  if (!src || idx < 0 || idx >= count || !IsReadable(src + (size_t)idx * TER_SOURCE_SIZE, 4))
+    return false;
+  uint32_t had = *(uint32_t *)(src + (size_t)idx * TER_SOURCE_SIZE);
+  uint32_t owner = cp[OFF_CP_OWNER];
+  if (had == owner)
+    return false;
+  int before1 = 0, before2 = 0, tiles = 0;
+  CountTerritoryTiles(gs, OFF_GS_TER_TILE_MAP, &before1, &before2, &tiles);
+  TArrayPtrMin arr = {capturers, numCapturers, numCapturers};
+  // The multicast, for the clients (and the host where it runs locally).
+  // Shallow copies of the letter and the capturer list: ProcessEvent does
+  // not destroy the caller's parameter block.
+  bool sent = false;
+  {
+    static void *s_fn = nullptr;
+    if (!s_fn) {
+      FNameMin n = {};
+      ((tFNameCtor)(g_base + RVA_FNAME_CTOR_WIDE))(&n, L"OnCapturePointHasBeenCaptured", 1 /* FNAME_Add */);
+      s_fn = ((tFindFunctionCheckedCp)(g_base + RVA_FIND_FUNCTION_CHECKED_CP))(gs, *(uint64_t *)&n);
+    }
+    if (s_fn) {
+      alignas(16) uint8_t parms[0x28] = {};
+      parms[0] = (uint8_t)owner;
+      *(int32_t *)(parms + 4) = idx;
+      memcpy(parms + 8, cp + OFF_CP_UI_LETTER, 16);
+      memcpy(parms + 0x18, &arr, 16);
+      __try {
+        ((tProcessEventVirtCp)vt[VT_PROCESS_EVENT_CP / 8])(gs, s_fn, parms);
+        sent = true;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Logf("conquest: EXCEPTION sending OnCapturePointHasBeenCaptured");
+      }
+    }
+  }
+  bool ranHere = *(uint32_t *)(src + (size_t)idx * TER_SOURCE_SIZE) == owner;
+  if (!ranHere)
+    ((tGsCpOwnerChanged)vt[VT_GS_TER_CP_OWNER_CHANGED / 8])(gs, owner, idx, cp + OFF_CP_UI_LETTER, &arr);
+  int after1 = 0, after2 = 0;
+  CountTerritoryTiles(gs, OFF_GS_TER_TILE_MAP, &after1, &after2, &tiles);
+  ++g_ter.ownerSyncs;
+  const char *nm = NameText(((UObjectMin *)cp)->Name);
+  Logf("conquest: %s (index %d) owner %u -> %u (%s, %d capturer(s)) -- %s; point map T1 %d -> "
+       "%d, T2 %d -> %d tiles", nm ? nm : "?", idx, had, owner, why, numCapturers,
+       !sent ? "multicast NOT sent, GameState told directly (0x3A2610)"
+             : ranHere ? "multicast OnCapturePointHasBeenCaptured sent (ran here too)"
+                       : "multicast OnCapturePointHasBeenCaptured sent, host told directly (0x3A2610)",
+       before1, after1, before2, after2);
   return true;
 }
 
@@ -4501,12 +4876,522 @@ static void CountShipTiles(uint8_t *gs, int *t1, int *t2, int *ships) {
   }
 }
 
-static void ConquestTick(uint8_t *gm) {
-  static int s_enabled = -1;
-  if (s_enabled < 0)
-    s_enabled = ConquestScoreEnabled() ? 1 : 0;
-  if (!s_enabled)
+// ---------------------------------------------------------------------------
+// Capture and ship-speed diagnostics (on; dn_host_no_conquest_capture_log.txt
+// turns them off)
+//
+// Player report 2026-10-29 (Skybridge, solo with bots): flying into A or B
+// captured nothing. The same evening on Gorge two players captured A and B
+// (host log: capturers VH_YPlayerCtrl_TER_BP_C), so captures do work for
+// players. Which condition stopped them is not known. The capture logic
+// (0x5583F0, from the point's tick), read in the exe:
+//   - Candidates are the actors overlapping the point's sphere; 0x536A00 keeps
+//     a ship only if its CENTRE is within m_overlapRadius (+0x404) and its
+//     state (+0x941) is not 2 or 3, and adds the ship's influence (+0x438) to
+//     its team's slot of the point's per-team array (+0x440, 5 floats).
+//   - More than one team with influence = contested (+0x4A1): no progress.
+//   - Progress (+0x4A4) grows by (influence * m_captureSpeedUpTimePerSecond
+//     +0x49C + m_captureReductionTimePerSecond +0x460) per second, after first
+//     draining another team's progress, until m_timeToOwn (+0x4A8; when owned
+//     and +0x4C4 is set, m_timeToNeutralize +0x4AC).
+// So every 2 s, while a human ship is within 1.5x the radius of an unlocked
+// point, this logs that point's state and every ship near it; and every 30 s
+// each ship's speed, measured from its position (bots reported slower than
+// players' heaviest Dreadnoughts).
+#define OFF_CP_RADIUS 0x404
+#define OFF_CP_INFLUENCE 0x440
+#define OFF_CP_CAPTURING_TEAM 0x458
+#define OFF_CP_PREV_CAPTURING_TEAM 0x459
+#define OFF_CP_SPEED_UP 0x49C
+#define OFF_CP_REDUCTION 0x460
+#define OFF_CP_OBJECTIVE_TEAMS 0x478
+#define OFF_CP_BEING_CAPTURED 0x4A0
+#define OFF_CP_CONTESTED 0x4A1
+#define OFF_CP_PROGRESS 0x4A4
+#define OFF_CP_TIME_TO_OWN 0x4A8
+#define OFF_CP_TIME_TO_NEUTRALIZE 0x4AC
+#define OFF_PAWN_CAPTURE_INFLUENCE 0x438
+#define OFF_PAWN_SHIP_STATE 0x941
+#define OFF_CP_PAWNS_IN_RANGE 0x420
+
+static bool ConquestCaptureLogEnabled() {
+  static int s_on = -1;
+  if (s_on < 0)
+    s_on = SwitchOn("DN_HOST_NO_CONQUEST_CAPTURE_LOG", "dn_host_no_conquest_capture_log.txt") ? 0 : 1;
+  return s_on == 1;
+}
+
+static bool ActorLocationRoot(void *actor, float out[3]) {
+  if (!IsReadable((uint8_t *)actor + OFF_ACTOR_ROOT_COMPONENT, 8))
+    return false;
+  uint8_t *comp = *(uint8_t **)((uint8_t *)actor + OFF_ACTOR_ROOT_COMPONENT);
+  if (!comp || !IsReadable(comp + OFF_COMP_WORLD_LOC, 12))
+    return false;
+  memcpy(out, comp + OFF_COMP_WORLD_LOC, 12);
+  return true;
+}
+
+static bool IsHumanShip(uint8_t *pawn) {
+  if (!IsReadable(pawn + OFF_PAWN_CONTROLLER, 8))
+    return false;
+  void *ctrl = *(void **)(pawn + OFF_PAWN_CONTROLLER);
+  return ctrl && strstr(ClassNameOf(ctrl), "PlayerCtrl") != nullptr;
+}
+
+// The point's tuning, once per point at set-up.
+static void LogCapturePointTuning(uint8_t *cp, const char *name) {
+  if (!IsReadable(cp + OFF_CP_OBJECTIVE_TEAMS, 16) || !IsReadable(cp + OFF_CP_TIME_TO_NEUTRALIZE, 4))
     return;
+  uint8_t *teams = *(uint8_t **)(cp + OFF_CP_OBJECTIVE_TEAMS);
+  int numTeams = *(int32_t *)(cp + OFF_CP_OBJECTIVE_TEAMS + 8);
+  char list[32] = "";
+  for (int i = 0, o = 0; teams && i < numTeams && i < 8 && IsReadable(teams + i, 1); ++i)
+    o += _snprintf_s(list + o, sizeof(list) - o, _TRUNCATE, "%s%d", i ? "," : "", teams[i]);
+  Logf("conquest capture: %s -- radius %.0f, time to own %.1f s, to neutralize %.1f s, speed-up %.2f/s per "
+       "influence, reduction %.2f/s, objective teams [%s]",
+       name, *(float *)(cp + OFF_CP_RADIUS), *(float *)(cp + OFF_CP_TIME_TO_OWN),
+       *(float *)(cp + OFF_CP_TIME_TO_NEUTRALIZE), *(float *)(cp + OFF_CP_SPEED_UP),
+       *(float *)(cp + OFF_CP_REDUCTION), list);
+}
+
+static void CaptureWatch(uint8_t *gs, uint8_t **cps, int numCps) {
+  static DWORD s_last = 0;
+  DWORD now = GetTickCount();
+  if (now - s_last < 2000)
+    return;
+  s_last = now;
+  uint8_t *data = *(uint8_t **)(gs + OFF_GS_TER_SHIPS);
+  int num = *(int32_t *)(gs + OFF_GS_TER_SHIPS + 8);
+  if (!data || num <= 0 || num > 256 || !IsReadable(data, (size_t)num * 8))
+    return;
+  for (int c = 0; c < numCps; ++c) {
+    uint8_t *cp = cps[c];
+    if (!cp || cp[OFF_CP_LOCKED] || !IsReadable(cp + OFF_CP_PROGRESS, 0x10) ||
+        !IsReadable(cp + OFF_CP_PAWNS_IN_RANGE, 0x30))
+      continue;
+    float at[3];
+    float radius = *(float *)(cp + OFF_CP_RADIUS);
+    if (!ActorLocationRoot(cp, at) || !(radius > 0.0f))
+      continue;
+    char ships[640] = "";
+    int o = 0, numNear = 0;
+    bool human = false;
+    void **inRange = *(void ***)(cp + OFF_CP_PAWNS_IN_RANGE);
+    int numInRange = *(int32_t *)(cp + OFF_CP_PAWNS_IN_RANGE + 8);
+    for (int i = 0; i < num; ++i) {
+      uint8_t *pawn = (uint8_t *)((tWeakGet)(g_base + RVA_WEAK_PTR_GET))(data + (size_t)i * 8);
+      float p[3];
+      if (!pawn || !IsReadable(pawn + OFF_PAWN_SHIP_STATE, 1) || !ActorLocationRoot(pawn, p))
+        continue;
+      float dx = p[0] - at[0], dy = p[1] - at[1], dz = p[2] - at[2];
+      float ratio = sqrtf(dx * dx + dy * dy + dz * dz) / radius;
+      if (ratio > 1.5f)
+        continue;
+      bool isHuman = IsHumanShip(pawn);
+      human |= isHuman;
+      bool listed = false;
+      for (int k = 0; inRange && k < numInRange && k < 64 && IsReadable(inRange + k, 8); ++k)
+        listed |= inRange[k] == pawn;
+      ++numNear;
+      if (o < (int)sizeof(ships) - 96)
+        o += _snprintf_s(ships + o, sizeof(ships) - o, _TRUNCATE, "%s%.28s T%d%s %.2fr infl %.2f state %d%s",
+                         o ? "; " : "", ClassNameOf(pawn), ShipTeam(pawn), isHuman ? " HUMAN" : "", ratio,
+                         *(float *)(pawn + OFF_PAWN_CAPTURE_INFLUENCE), pawn[OFF_PAWN_SHIP_STATE],
+                         listed ? " counted" : "");
+    }
+    if (!human)
+      continue;
+    float *infl = *(float **)(cp + OFF_CP_INFLUENCE);
+    int numInfl = *(int32_t *)(cp + OFF_CP_INFLUENCE + 8);
+    float f[5] = {0, 0, 0, 0, 0};
+    for (int t = 0; infl && t < numInfl && t < 5 && IsReadable(infl + t, 4); ++t)
+      f[t] = infl[t];
+    Logf("conquest capture: %s owner %d capturing %d (prev %d) %s%s progress %.1f/%.1f, influence T1 %.2f T2 %.2f, "
+         "%d counted -- near: %s",
+         NameText(((UObjectMin *)cp)->Name), cp[OFF_CP_OWNER], cp[OFF_CP_CAPTURING_TEAM],
+         cp[OFF_CP_PREV_CAPTURING_TEAM], cp[OFF_CP_BEING_CAPTURED] ? "being captured" : "idle",
+         cp[OFF_CP_CONTESTED] ? " CONTESTED" : "", *(float *)(cp + OFF_CP_PROGRESS),
+         *(float *)(cp + OFF_CP_TIME_TO_OWN), f[1], f[2], numInRange, numNear ? ships : "-");
+  }
+}
+
+static void ShipSpeedLog(uint8_t *gs) {
+  struct Sample { void *pawn; float at[3]; DWORD t; };
+  static Sample s_prev[64];
+  static int s_numPrev = 0;
+  static DWORD s_last = 0;
+  DWORD now = GetTickCount();
+  if (s_last && now - s_last < 30000)
+    return;
+  s_last = now;
+  uint8_t *data = *(uint8_t **)(gs + OFF_GS_TER_SHIPS);
+  int num = *(int32_t *)(gs + OFF_GS_TER_SHIPS + 8);
+  if (!data || num <= 0 || num > 64 || !IsReadable(data, (size_t)num * 8))
+    return;
+  Sample cur[64];
+  int numCur = 0;
+  for (int i = 0; i < num; ++i) {
+    uint8_t *pawn = (uint8_t *)((tWeakGet)(g_base + RVA_WEAK_PTR_GET))(data + (size_t)i * 8);
+    Sample s = {pawn, {0, 0, 0}, now};
+    if (!pawn || !ActorLocationRoot(pawn, s.at))
+      continue;
+    cur[numCur++] = s;
+    for (int k = 0; k < s_numPrev; ++k) {
+      if (s_prev[k].pawn != pawn)
+        continue;
+      float dx = s.at[0] - s_prev[k].at[0], dy = s.at[1] - s_prev[k].at[1], dz = s.at[2] - s_prev[k].at[2];
+      float secs = (now - s_prev[k].t) / 1000.0f;
+      if (secs > 1.0f)
+        Logf("conquest speed: %s T%d%s -- %.0f units/s average over %.0f s", ClassNameOf(pawn), ShipTeam(pawn),
+             IsHumanShip(pawn) ? " HUMAN" : "", sqrtf(dx * dx + dy * dy + dz * dz) / secs, secs);
+      break;
+    }
+  }
+  memcpy(s_prev, cur, sizeof(Sample) * numCur);
+  s_numPrev = numCur;
+}
+
+// ---------------------------------------------------------------------------
+// Conquest personal score
+//
+// The scoring table has four Conquest rows -- TerritoryContribution
+// ("TERRITORY HELD"), TerritoryCleared ("HARVESTER"), TerritoryCapturedPoint
+// ("POINT SECURED"), TerritoryProtectCP ("POINT DEFENDED") -- and no Conquest
+// host ever scored one. Verified in the exe 2026-10-28:
+//   - They belong to UYScoringEventManager_Territory (class 0x614A90, parent
+//     YScoringEventManager_MP, size 0x7C0). Its init (vtable +0x1E0 =
+//     0x422980) runs the MP init (0x3FD6C0: the kill/assist/... handlers),
+//     then binds CheckTerritoryCleared (0x416A30) and CheckProtectCP
+//     (0x416430) to the manager's kill delegate (+0xA0, the one every kill
+//     broadcasts), CheckTerritoryConquered (0x416D30) to +0x670, a no-op to
+//     +0x6E0 (TerritoryCapturingPoint, no score) and
+//     CheckTerritoryCapturedPoint (0x4168C0) to +0x750.
+//   - NOTHING in the exe creates that class. Every multiplayer game mode makes
+//     its manager in 0x369AF0 / 0x369A20 (two identical copies in different
+//     game mode vtables): NewObject<YScoringEventManager_MP>(gm,
+//     "ScoringEventManager") into gm+0x740, then vtable +0x1E0(mgr, world,
+//     gm). YGameMode_Territory overrides nothing but its destructor, so the
+//     server build's override that made the Territory manager is gone, and
+//     Conquest has been running the plain MP manager.
+//   - And nothing broadcasts +0x670 or +0x750: that was server game mode
+//     code too.
+// So: for a YGameMode_Territory, the creator makes the Territory manager
+// instead (same outer, name, flags and init). Kills then reach the two kill
+// checks on their own. Every score update (10 s) this calls
+// CheckTerritoryConquered for each ship the GameState counts (gs+0x1E88), and
+// after a capture (0x55E0D0, below) CheckTerritoryCapturedPoint for each
+// controller of the new owner's ships in the point's radius -- the list the
+// exe's own capture code builds for its owner-change delegate (0x542990:
+// m_pawnsWithinRange +0x420 of that team -> APawn::Controller).
+// The checks themselves are the game's: CheckTerritoryConquered scores when
+// the ship holds more of its potential territory than the row's first value
+// (0.6; GetPawnTerritoryPotentialClaimedPercentage 0x41FC80 = pawn +0x854,
+// cut by the second value 0.75 for every ally whose radius it is in, over its
+// own radius' share of the grid).
+// GUESS: the conquered check runs at each score update (the original's
+// interval is unknown; the ribbon wants 20 of them), and every capture scores
+// for the capturers, neutral or enemy point alike (the check does not ask).
+#define RVA_GM_CREATE_SCORING_MGR_A 0x369AF0
+#define RVA_GM_CREATE_SCORING_MGR_B 0x369A20
+#define RVA_SCORING_MGR_TERRITORY_CLASS 0x614A90 // StaticClass(L"/Script/DreadGame")
+#define RVA_STATIC_CONSTRUCT_OBJECT 0xD759E0     // as 0x369AF0 calls it
+#define RVA_FNAME_FROM_WIDE 0xC9CFA0             // FName(const TCHAR*, FNAME_Add)
+#define RVA_TER_CHECK_CONQUERED 0x416D30
+#define RVA_TER_CHECK_CAPTURED_POINT 0x4168C0
+#define RVA_CP_ON_CAPTURED 0x55E0D0              // (cp, bool silent)
+#define RVA_PAWN_GET_HEALTH 0x579170             // leaf: health component +0x9A8 -> +0x1D8
+#define OFF_GM_SCORING_MGR 0x740
+#define VT_SCORING_MGR_INIT 0x1E0
+#define OFF_CP_PAWNS_IN_RANGE 0x420              // TArray<APawn*> m_pawnsWithinRange
+#define TER_SCORING_EVENT_SIZE 0x40              // the checks read +0x08 (controller)
+// GetPawnTerritoryPotentialClaimedPercentage (mgr, pawn, crowding factor):
+// pawn +0x854 (its claimed tiles / the grid, set by the GameState's ship pass
+// at 0x394E84) over pi r^2 / grid area, r from gs+0x2020 by ship class.
+#define RVA_TER_POTENTIAL_CLAIMED 0x41FC80
+typedef float(__fastcall *tTerPotentialClaimed)(void *mgr, void *pawn, float crowding);
+typedef void(__fastcall *tGmCreateScoringMgr)(void *gm);
+typedef void *(__fastcall *tStaticClassFn)(const wchar_t *package);
+typedef void *(__fastcall *tStaticConstructObject)(void *cls, void *outer, uint64_t name, uint32_t flags,
+                                                   uint32_t internalFlags, void *tmpl, bool copyTransients,
+                                                   void *instancingGraph);
+typedef uint64_t *(__fastcall *tFNameFromWide)(uint64_t *out, const wchar_t *s, int find);
+typedef void(__fastcall *tTerCheck)(void *mgr, void *event);
+typedef float(__fastcall *tPawnGetHealth)(void *pawn);
+typedef void(__fastcall *tCpOnCaptured)(void *cp, char silent);
+static tCpOnCaptured g_origCpOnCaptured = nullptr;
+
+static void *TerritoryScoringClass() {
+  static void *s_cls = nullptr;
+  if (!s_cls)
+    s_cls = ((tStaticClassFn)(g_base + RVA_SCORING_MGR_TERRITORY_CLASS))(L"/Script/DreadGame");
+  return s_cls;
+}
+
+// The Territory manager of this game mode, or null.
+static void *TerritoryScoringManager(uint8_t *gm) {
+  if (!gm || !IsReadable(gm + OFF_GM_SCORING_MGR, 8))
+    return nullptr;
+  UObjectMin *mgr = *(UObjectMin **)(gm + OFF_GM_SCORING_MGR);
+  void *cls = TerritoryScoringClass();
+  return mgr && cls && IsReadable(mgr, sizeof(UObjectMin)) && mgr->Class == cls ? mgr : nullptr;
+}
+
+static void TerCheckFor(void *mgr, uintptr_t rva, void *controller) {
+  alignas(16) uint8_t ev[TER_SCORING_EVENT_SIZE] = {};
+  ((tWeakSet)(g_base + RVA_WEAK_PTR_SET))(ev + 8, controller);
+  ((tTerCheck)(g_base + rva))(mgr, ev);
+}
+
+// CheckTerritoryConquered for every live ship the GameState counts.
+static int TerContributionPass(uint8_t *gm, uint8_t *gs) {
+  void *mgr = TerritoryScoringManager(gm);
+  if (!mgr)
+    return 0;
+  uint8_t *data = *(uint8_t **)(gs + OFF_GS_TER_SHIPS);
+  int num = *(int32_t *)(gs + OFF_GS_TER_SHIPS + 8);
+  if (!data || num <= 0 || num > 256 || !IsReadable(data, (size_t)num * 8))
+    return 0;
+  int calls = 0;
+  for (int i = 0; i < num; ++i) {
+    uint8_t *pawn = (uint8_t *)((tWeakGet)(g_base + RVA_WEAK_PTR_GET))(data + (size_t)i * 8);
+    if (!pawn || !IsReadable(pawn + OFF_PAWN_CONTROLLER, 8) || !ShipTeam(pawn))
+      continue;
+    void *ctrl = *(void **)(pawn + OFF_PAWN_CONTROLLER);
+    if (!ctrl || !(((tPawnGetHealth)(g_base + RVA_PAWN_GET_HEALTH))(pawn) > 0.0f))
+      continue;
+    TerCheckFor(mgr, RVA_TER_CHECK_CONQUERED, ctrl);
+    ++calls;
+    // Diagnostic for "TerritoryContribution never awards" (0 of 3,890 checks
+    // in the two 10-29 Skybridge matches): the check scores when this ratio
+    // (the ship's claimed share over its potential, allies within their
+    // radius cutting it by the row's second value) beats the row's first,
+    // VAL(0.6;0.75). The 0.75 here is that table value, for the log only.
+    float ratio = ((tTerPotentialClaimed)(g_base + RVA_TER_POTENTIAL_CLAIMED))(mgr, pawn, 0.75f);
+    if (ratio == ratio && ratio > g_ter.bestPotential)
+      g_ter.bestPotential = ratio;
+  }
+  return calls;
+}
+
+// YCapturePoint::OnCaptured (0x55E0D0, silent = the setup path): after the
+// game's own work, CheckTerritoryCapturedPoint for each capturer.
+static void __fastcall HookCpOnCaptured(void *cp, char silent) {
+  g_origCpOnCaptured(cp, silent);
+  if (silent)
+    return;
+  __try {
+    uint8_t *gm = (uint8_t *)g_ter.gm;
+    uint8_t *p = (uint8_t *)cp;
+    if (!gm || !IsReadable(p + OFF_CP_OWNER, 1) || !IsReadable(p + OFF_CP_PAWNS_IN_RANGE, 16))
+      return;
+    int team = p[OFF_CP_OWNER];
+    uint8_t **pawns = *(uint8_t ***)(p + OFF_CP_PAWNS_IN_RANGE);
+    int num = *(int32_t *)(p + OFF_CP_PAWNS_IN_RANGE + 8);
+    // The capturing team's ships in range, by controller.
+    void *ctrls[64];
+    const char *kinds[64];
+    int nCtrls = 0;
+    if ((team == 1 || team == 2) && pawns && num > 0 && num <= 128 && IsReadable(pawns, (size_t)num * 8))
+      for (int i = 0; i < num && nCtrls < 64; ++i) {
+        uint8_t *pawn = pawns[i];
+        if (!pawn || ShipTeam(pawn) != team || !IsReadable(pawn + OFF_PAWN_CONTROLLER, 8))
+          continue;
+        void *ctrl = *(void **)(pawn + OFF_PAWN_CONTROLLER);
+        if (!ctrl)
+          continue;
+        kinds[nCtrls] = ClassNameOf(ctrl);
+        ctrls[nCtrls++] = ctrl;
+      }
+    if (IsReadable(gm + OFF_GM_GAMESTATE, 8))
+      SyncPointOwner(*(uint8_t **)(gm + OFF_GM_GAMESTATE), p, ctrls, nCtrls, "captured");
+    void *mgr = TerritoryScoringManager(gm);
+    if (!mgr)
+      return;
+    for (int i = 0; i < nCtrls; ++i)
+      TerCheckFor(mgr, RVA_TER_CHECK_CAPTURED_POINT, ctrls[i]);
+    g_ter.captureCalls += nCtrls;
+    Logf("conquest scoring: %s captured by team %d -- TerritoryCapturedPoint checked for %d capturer(s) of %d in range "
+         "(%s%s%s)", NameText(((UObjectMin *)cp)->Name) ? NameText(((UObjectMin *)cp)->Name) : "?", team, nCtrls, num,
+         nCtrls > 0 ? kinds[0] : "none", nCtrls > 1 ? ", " : "", nCtrls > 1 ? kinds[1] : "");
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("conquest scoring: EXCEPTION 0x%08X after a capture", GetExceptionCode());
+  }
+}
+
+// Conquest spawns
+//
+// Player report 2026-10-29 (Skybridge): "I spawned into enemy team twice in
+// this match and have seen enemies spawn near ours." Verified in the exe and
+// the maps the same day:
+//   - Respawns go through YGameMode's player-start chooser 0x36C1A0 (vtable
+//     +0x5F0 of every multiplayer mode; "Spawning a pawn for player" 25 times
+//     for one player in that match). It takes every active YPlayerStart whose
+//     m_team (+0x3F0) is none or the player's team (PC +0xC30), asks the mode
+//     whether the start suits it (vtable +0x8B8), then rates them
+//     (m_useSpawnScoring, +0x6A3) or, with that off, picks one AT RANDOM.
+//   - GameMode_TER_BP is the only mode Blueprint that turns m_useSpawnScoring
+//     off, and YGameMode_Territory's +0x8B8 is the shared `mov al,1; ret` stub
+//     0x15FBF00, as for every mode but Invasion -- Invasion's own (0x3756A0)
+//     admits a start only when its m_gameMode (+0x418) is 1..2 (YGMF_ALL,
+//     YGMF_TDM).
+//   - Each map's _Territory sublevel places its own starts, tagged
+//     m_gameMode YGMF_TER and a team (Skybridge 8 + 8, Gorge 13 + 13; enum
+//     YGMF_NONE/ALL/TDM/TE/TER = 0..4, the YPlayerStart ctor 0x5A8E50 defaults
+//     to ALL). The persistent level keeps the other modes' starts, all active
+//     (ActivateBattlePlayerStarts 0x3B54D0 enables every start that is not an
+//     orbit start): MP_Skybridge_P has 90 YGMF_TDM and 47 YGMF_TE starts with
+//     NO team, spread over the whole map, so a Conquest respawn landed on a
+//     TER start of its own team about 8 times in 160.
+// So for a YGameMode_Territory this hides (m_active +0x424 off) every start
+// tagged for another mode around the game's own chooser, restoring each one
+// after; the rest of the choice is the game's. GUESS: the server build's
+// Territory mode filtered like Invasion's, for YGMF_ALL and YGMF_TER; the
+// exe has only the stub, but the designers tagged every Conquest start TER
+// and switched the rating off. If nothing is left (all of the team's starts
+// blocked), the unfiltered choice stands.
+#define RVA_GM_CHOOSE_PLAYER_START 0x36C1A0
+#define OFF_CLASSPTR_PLAYER_START 0x3E11F80
+#define OFF_PS_TEAM 0x3F0
+#define OFF_PS_GAME_MODE 0x418
+#define OFF_PS_ACTIVE 0x424
+#define YGMF_ALL 1
+#define YGMF_TER 4
+typedef void *(__fastcall *tChoosePlayerStart)(void *gm, void *ctrl);
+extern tChoosePlayerStart g_origChoosePlayerStart; // the fallback hook (HookChoosePlayerStart) owns it
+
+static bool IsTerritoryMode(void *gm) {
+  static void *s_gm = nullptr;
+  static bool s_ter = false;
+  if (gm != s_gm) {
+    s_gm = gm;
+    s_ter = gm && ClassChainContains((UObjectMin *)gm, "YGameMode_Territory");
+  }
+  return s_ter;
+}
+
+// The starts are reshaped around the game's own chooser by byte patches
+// (m_active, m_onlyFighterJets, m_team), each put back right after.
+#define OFF_PS_ONLY_JETS 0x425 // m_onlyFighterJets: the chooser skips such starts
+#define YGMF_TE 3
+struct StartPatch {
+  uint8_t *p;
+  uint16_t off;
+  uint8_t old;
+};
+static StartPatch g_startPatches[2048];
+static int g_numStartPatches = 0;
+static void PatchStart(uint8_t *ps, int off, uint8_t v) {
+  if (ps[off] == v || g_numStartPatches >= 2048)
+    return;
+  g_startPatches[g_numStartPatches++] = {ps, (uint16_t)off, ps[off]};
+  ps[off] = v;
+}
+static void RestoreStarts() {
+  while (g_numStartPatches > 0) {
+    StartPatch &sp = g_startPatches[--g_numStartPatches];
+    sp.p[sp.off] = sp.old;
+  }
+}
+// Every live YPlayerStart; returns how many (at most cap).
+static int AllPlayerStarts(uint8_t **out, int cap) {
+  void *cls = *(void **)(g_base + OFF_CLASSPTR_PLAYER_START);
+  FUObjectArrayMin *arr = GObjects();
+  if (!cls || !arr || !arr->Objects)
+    return 0;
+  int n = 0;
+  for (int i = 0; i < arr->NumElements && n < cap; ++i) {
+    UObjectMin *o = arr->Objects[i].Object;
+    if (!o || (o->Flags & RF_CDO_OR_ARCHETYPE) || (arr->Objects[i].Flags & OBJ_PENDING_KILL) ||
+        !ClassIsAncestor(o->Class, cls))
+      continue;
+    out[n++] = (uint8_t *)o;
+  }
+  return n;
+}
+
+// Conquest: hide every active start tagged for another mode.
+static void PrepareConquestStarts(int *hidden, int *ours) {
+  static uint8_t *s_all[1024];
+  int n = AllPlayerStarts(s_all, 1024);
+  *hidden = *ours = 0;
+  for (int i = 0; i < n; ++i) {
+    uint8_t *ps = s_all[i];
+    uint8_t mode = ps[OFF_PS_GAME_MODE];
+    if (mode == YGMF_ALL || mode == YGMF_TER) {
+      *ours += ps[OFF_PS_ACTIVE] ? 1 : 0;
+      continue;
+    }
+    if (ps[OFF_PS_ACTIVE]) {
+      PatchStart(ps, OFF_PS_ACTIVE, 0);
+      ++*hidden;
+    }
+  }
+}
+
+static bool IsTeamEliminationMode(void *gm);
+static const char *PrepareTeStarts(void *ctrl, int *hidden, int *ours); // Team Elimination section
+static void *TePickStart(void *gm, void *ctrl, int *cands, int *inUse, int *nearShip);
+
+// The game's chooser with the starts shaped for Conquest / TE; the player
+// start fallback hook (HookChoosePlayerStart) calls this in its place.
+static void *ChooseStartByMode(void *gm, void *ctrl) {
+  bool ter = IsTerritoryMode(gm), te = !ter && IsTeamEliminationMode(gm) && TeSpawnsEnabled();
+  if (!ter && !te)
+    return g_origChoosePlayerStart(gm, ctrl);
+  int hidden = 0, ours = 0;
+  const char *rule = "ALL/TER";
+  __try {
+    if (ter)
+      PrepareConquestStarts(&hidden, &ours);
+    else
+      rule = PrepareTeStarts(ctrl, &hidden, &ours);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("spawns: EXCEPTION 0x%08X shaping the player starts", GetExceptionCode());
+  }
+  bool patched = g_numStartPatches > 0;
+  void *start = g_origChoosePlayerStart(gm, ctrl);
+  int cands = -1, inUse = 0, nearShip = 0;
+  if (!start && patched && te) {
+    __try {
+      start = TePickStart(gm, ctrl, &cands, &inUse, &nearShip);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      Logf("te spawns: EXCEPTION picking a start");
+    }
+  }
+  RestoreStarts();
+  bool fallback = false;
+  if (!start && patched) {
+    fallback = true;
+    start = g_origChoosePlayerStart(gm, ctrl);
+  }
+  static void *s_logGm = nullptr;
+  static int s_logged = 0;
+  if (s_logGm != gm) {
+    s_logGm = gm;
+    s_logged = 0;
+  }
+  __try {
+    if (s_logged < 40 || fallback || cands >= 0) {
+      ++s_logged;
+      uint8_t *ps = (uint8_t *)start;
+      const char *nm = ps ? NameText(((UObjectMin *)ps)->Name) : nullptr;
+      char why[192] = "";
+      if (cands >= 0)
+        _snprintf(why, sizeof why,
+                  " -- the game's chooser found all %d of the team's starts blocked (%d in use, %d with a ship "
+                  "within the block radius)%s",
+                  cands, inUse, nearShip, fallback ? "" : "; the mod picked the one farthest from every ship");
+      Logf("%s spawns: %s %p -> %s (mode %d, team %d, jets only %d)%s%s; %d start(s) hidden, %d %s start(s) usable",
+           ter ? "conquest" : "te", ClassNameOf(ctrl), ctrl, ps ? (nm ? nm : "?") : "none",
+           ps ? ps[OFF_PS_GAME_MODE] : -1, ps ? ps[OFF_PS_TEAM] : -1, ps ? ps[OFF_PS_ONLY_JETS] : -1, why,
+           fallback ? " -- FALLBACK: no start left under the rule, unfiltered choice" : "", hidden, ours, rule);
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+  return start;
+}
+
+static void ConquestTick(uint8_t *gm) {
   __try {
     if (!IsReadable(gm + OFF_GM_GAMESTATE, 8) || !IsReadable(gm + OFF_GM_TER_SCORE_INTERVAL, 4))
       return;
@@ -4534,40 +5419,103 @@ static void ConquestTick(uint8_t *gm) {
       memset(&g_ter, 0, sizeof(g_ter));
       g_ter.gm = gm;
       g_ter.lastScore = now;
+      g_ter.armedAt = now;
       *(int32_t *)(gs + OFF_GS_TER_SCORE_FOR_WINNING) = target;
       Logf("conquest: match %p -- score rule armed: %d to win, every %.1f s, multiplier %.3f (using %.3f), "
            "threshold %d; territory volume %p grid %.0f x %.0f; m_maxMatchTime %.2f min (+0x884; GameMode_TER_BP "
-           "sets none, the other modes 20)",
-           gm, target, every, mult, useMult, threshold, vol, gw, gh, *(float *)(gm + 0x884));
+           "sets none, the other modes 20); territory %% of %s; linking %d; scoring manager %s",
+           gm, target, every, mult, useMult, threshold, vol, gw, gh, *(float *)(gm + 0x884),
+           "the whole grid",
+           gs[0x1E2F], IsReadable(gm + OFF_GM_SCORING_MGR, 8) ? ClassNameOf(*(void **)(gm + OFF_GM_SCORING_MGR)) : "?");
     }
     if (g_ter.ended)
       return;
+    // The capture points are set up as soon as they exist, BEFORE the match
+    // starts. CHANGED 2026-11-02: this waited for the match to run, and the
+    // client's Conquest HUD never showed a point (player report, Gorge 18:19:
+    // "A and B don't even show on mini-map", no team base flags, and their own
+    // capture of A at 18:22:07 showed nothing). Verified in the exe:
+    //   - a client registers a point with its player controller only from
+    //     OnRep_StationIndex (0x54FD60 -> the point's vtable +0x5E0 =
+    //     0x554680 -> AYPlayerController_TER vtable +0xFD8 = 0x5BEBB0, filed by
+    //     m_stationIndex); the point's BeginPlay (0x535660) registers only in
+    //     standalone;
+    //   - AYPlayerController_TER::SetYPawn (0x5C33E0) hands that list to the
+    //     HUD once, on the first pawn (UYHUDWidget_Territory::
+    //     PostInitializeFromPC 0x48D330, "received %d capture points"; the
+    //     widget's +0x498 flag), and the HUD builds every minimap and viewport
+    //     marker, the team bases included, from that copy (0x484040).
+    // Players get their first (orbit) pawn during the pre-match countdown, so
+    // an index given at match start came after every HUD was built: host log
+    // 18:19, first pawn 18:20:25, points indexed 18:21:45. Activating a point
+    // early changes nothing on the server: its tick captures only while the
+    // match runs (0x55F030), and the score below starts with the match.
+    if (!g_ter.pointsReady && !gs[OFF_GS_MATCH_OVER] && now - g_ter.lastPointScan >= 1000) {
+      g_ter.lastPointScan = now;
+      g_ter.pointsReady = SetUpCapturePoints(gs);
+      if (g_ter.pointsReady) {
+        Logf("conquest: capture points set up %s the match started", gs[OFF_GS_MATCH_RUNNING] ? "after" : "before");
+        if (ConquestCaptureLogEnabled())
+          for (int i = 0; i < g_ter.numCps; ++i)
+            LogCapturePointTuning(g_ter.cps[i], NameText(((UObjectMin *)g_ter.cps[i])->Name));
+      }
+    }
     if (!gs[OFF_GS_MATCH_RUNNING] || gs[OFF_GS_MATCH_OVER]) {
+      // Test switch for a headless host with no player
+      // (dn_host_conquest_smoke.txt): start the match 20 s after arming
+      // (AGameMode::StartMatch, vtable +0x660 -- the StartMatch exec thunk
+      // 0x1EBD440 jumps there -- then the GameState's match-started setter
+      // 0x380F70, which the pre-match countdown would call), so the capture
+      // points, the territory map and the score run without anyone joining.
+      static int s_smoke = -1;
+      if (s_smoke < 0)
+        s_smoke = SwitchOn("DN_HOST_CONQUEST_SMOKE", "dn_host_conquest_smoke.txt") ? 1 : 0;
+      static void *s_smokeStarted = nullptr;
+      if (s_smoke && !gs[OFF_GS_MATCH_OVER] && s_smokeStarted != gm && now - g_ter.armedAt > 20000) {
+        s_smokeStarted = gm;
+        Logf("conquest: SMOKE -- starting match %p with nobody joined (dn_host_conquest_smoke.txt)", gm);
+        ((void(__fastcall *)(void *))(*(void ***)gm)[0x660 / 8])(gm);
+        ((void(__fastcall *)(void *, char))(g_base + 0x380F70))(gs, 1);
+      }
       g_ter.lastScore = now; // the score clock runs only while the match does
       return;
     }
-    if (!g_ter.pointsReady && now - g_ter.lastPointScan >= 1000) {
-      g_ter.lastPointScan = now;
-      g_ter.pointsReady = SetUpCapturePoints(gs);
+    if (g_ter.pointsReady && ConquestCaptureLogEnabled()) {
+      CaptureWatch(gs, g_ter.cps, g_ter.numCps);
+      ShipSpeedLog(gs);
     }
-    int t1 = 0, t2 = 0, mapTiles = 0, s1 = 0, s2 = 0, ships = 0;
-    bool ok = CountTerritoryTiles(gs, &t1, &t2, &mapTiles);
+    // Smoke only: 30 s into the match, give the first unlocked point to team 1
+    // the way a capture's owner change does (SetCapturePoint), so the sync
+    // below runs with nobody joined.
+    static void *s_smokeFlipped = nullptr;
+    if (g_ter.pointsReady && s_smokeFlipped != gm && now - g_ter.armedAt > 70000 &&
+        SwitchOn("DN_HOST_CONQUEST_SMOKE", "dn_host_conquest_smoke.txt"))
+      for (int i = 0; i < g_ter.numCps; ++i)
+        if (!g_ter.cps[i][OFF_CP_LOCKED]) {
+          s_smokeFlipped = gm;
+          Logf("conquest: SMOKE -- giving %s to team 1", NameText(((UObjectMin *)g_ter.cps[i])->Name));
+          ((tCpSetOwner)(g_base + RVA_CP_SET_OWNER))(g_ter.cps[i], 1);
+          break;
+        }
+    if (g_ter.pointsReady)
+      for (int i = 0; i < g_ter.numCps; ++i)
+        SyncPointOwner(gs, g_ter.cps[i], nullptr, 0, "owner changed outside a capture");
+    // The territory map (+0x1EA8, see above). Before the GameState's first
+    // full pass it is empty; the point map stands in until then.
+    int t1 = 0, t2 = 0, mapTiles = 0, p1 = 0, p2 = 0, pointTiles = 0, s1 = 0, s2 = 0, ships = 0;
+    bool ok = CountTerritoryTiles(gs, OFF_GS_TER_TERRITORY_MAP, &t1, &t2, &mapTiles);
+    bool pointsOk = CountTerritoryTiles(gs, OFF_GS_TER_TILE_MAP, &p1, &p2, &pointTiles);
     CountShipTiles(gs, &s1, &s2, &ships);
-    t1 += s1;
-    t2 += s2;
+    if (!ok || mapTiles == 0) {
+      ok = pointsOk;
+      t1 = p1;
+      t2 = p2;
+    }
     float total = gw * gh;
     int pct1 = 0, pct2 = 0;
-    // A team's percentage is its share of the CLAIMED territory, t / (t1 + t2).
-    // GUESS, chosen by the operator 2026-10-08 after the first live Conquest
-    // matches. As a share of the whole 30 x 30 grid, a team held 5-23%, and a
-    // 12-minute match stood at 736 vs 1050 when the players left. That is not
-    // the designers' 2500-to-win at +score every 10 s. As a share of the
-    // claimed tiles the two add up to 100, and an even match reaches 2500 in
-    // about 8-9 minutes.
-    (void)total;
-    if (ok && t1 + t2 > 0) {
-      pct1 = (int)(100.0f * t1 / (t1 + t2) + 0.5f);
-      pct2 = 100 - pct1;
+    if (ok && total > 0.0f) {
+      pct1 = (int)(100.0f * t1 / total + 0.5f);
+      pct2 = (int)(100.0f * t2 / total + 0.5f);
     }
     int32_t *terr = (int32_t *)(gs + OFF_GS_TER_TERRITORY_T1);
     bool changed = terr[0] != pct1 || terr[1] != pct2;
@@ -4581,14 +5529,18 @@ static void ConquestTick(uint8_t *gm) {
       if (pct2 > threshold)
         score[1] += (int)(pct2 * useMult + 0.5f);
       changed = true;
-      Logf("conquest: territory T1 %d%% T2 %d%% (%d/%d tiles of %.0f: %d in the point map, ships %d/%d from %d) "
-           "-> score T1 %d T2 %d / %d",
-           pct1, pct2, t1, t2, total, mapTiles, s1, s2, ships, score[0], score[1], target);
-      AwardTerritoryContribution(gm, gs);
+      int checked = TerContributionPass(gm, gs);
+      ++g_ter.contributionTicks;
+      g_ter.contributionCalls += checked;
+      Logf("conquest: territory T1 %d%% T2 %d%% (%d/%d of %.0f tiles; %d in the territory map, points %d/%d of %d, "
+           "ships' own claims %d/%d from %d) -> score T1 %d T2 %d / %d; TerritoryContribution checked for %d ship(s), "
+           "best claimed/potential so far %.2f (scores above 0.60)",
+           pct1, pct2, t1, t2, total, mapTiles, p1, p2, pointTiles, s1, s2, ships, score[0], score[1], target, checked,
+           g_ter.bestPotential);
       // Capture tick 0x5583F0: with exactly one team present (+0x440 floats,
       // per team) progress +0x4A4 grows by (presence * +0x49C + +0x460) * dt;
       // past +0x4A8 (neutral) or +0x4AC it calls vtable +0x5F8 (captured).
-      for (int i = 0; i < g_ter.ncp; ++i) {
+      for (int i = 0; i < g_ter.numCps; ++i) {
         uint8_t *cp = g_ter.cps[i];
         if (!IsReadable(cp + 0x400, 0xD0))
           continue;
@@ -4607,16 +5559,18 @@ static void ConquestTick(uint8_t *gm) {
       }
     } else if (now - g_ter.lastLog > 30000) {
       g_ter.lastLog = now;
-      Logf("conquest: territory T1 %d%% T2 %d%% (%d/%d tiles of %.0f, %d in the map%s)", pct1, pct2, t1, t2,
-           total, mapTiles, ok ? "" : ", map UNREADABLE");
+      Logf("conquest: territory T1 %d%% T2 %d%% (%d/%d tiles of %.0f, %d in the territory map%s)", pct1, pct2, t1,
+           t2, total, mapTiles, ok ? "" : ", map UNREADABLE");
     }
     if (changed)
       ((tActorVoidFn)(*(void ***)gs)[0x580 / 8])(gs); // AActor::ForceNetUpdate
     if (score[0] >= target || score[1] >= target) {
       g_ter.ended = true;
       gs[OFF_GS_WINNING_TEAM] = score[0] > score[1] ? 1 : score[1] > score[0] ? 2 : 3;
-      Logf("conquest: team %d reached %d (T1 %d, T2 %d) -- ending the match", gs[OFF_GS_WINNING_TEAM], target,
-           score[0], score[1]);
+      Logf("conquest: team %d reached %d (T1 %d, T2 %d) -- ending the match; TerritoryContribution checks %d over "
+           "%d updates (best claimed/potential %.2f), TerritoryCapturedPoint checks %d, point owner syncs %d",
+           gs[OFF_GS_WINNING_TEAM], target, score[0], score[1], g_ter.contributionCalls, g_ter.contributionTicks,
+           g_ter.bestPotential, g_ter.captureCalls, g_ter.ownerSyncs);
       void **vt = *(void ***)gm;
       ((void(__fastcall *)(void *))vt[VT_GM_END_MATCH / 8])(gm);
     }
@@ -4626,8 +5580,7 @@ static void ConquestTick(uint8_t *gm) {
 }
 
 // ---------------------------------------------------------------------------
-// Bots spawned before the match starts (on; dn_host_no_npc_ai_start.txt turns
-// it off)
+// Bots spawned before the match starts
 //
 // Operator report 2026-10-08: Conquest and Onslaught bots "just sit still and
 // ignore the objective". Verified in the exe the same day:
@@ -4679,11 +5632,6 @@ static void ReportFarAway(uint8_t *pawn, const char *what) {
 }
 
 static void NpcAiStartTick(uint8_t *gm) {
-  static int s_enabled = -1;
-  if (s_enabled < 0)
-    s_enabled = SwitchOn("DN_HOST_NO_NPC_AI_START", "dn_host_no_npc_ai_start.txt") ? 0 : 1;
-  if (!s_enabled)
-    return;
   __try {
     if (!IsReadable(gm + OFF_GM_GAMESTATE, 8))
       return;
@@ -4699,6 +5647,36 @@ static void NpcAiStartTick(uint8_t *gm) {
       return;
     void *npcCls = *(void **)(g_base + OFF_CLASSPTR_NPC_AI_CONTROLLER);
     static int s_started = 0;
+    // Diagnostic (Conquest, 2026-10-29: bots "standing still 9k meters away
+    // from the playable map"): the actor each scene NPC slot spawns at -- the
+    // entry's +0x30, whose root component (+0x198) gives the scene manager's
+    // spawn transform (0x2693A0) -- once per slot and match.
+    static void *s_spawnLogGm = nullptr;
+    static uint8_t s_spawnLogged[256];
+    if (s_spawnLogGm != gm) {
+      s_spawnLogGm = gm;
+      memset(s_spawnLogged, 0, sizeof(s_spawnLogged));
+    }
+    if (IsReadable(gs + OFF_GS_GAME_MODE_TYPE, 1) && gs[OFF_GS_GAME_MODE_TYPE] == YGMT_TER)
+      for (int i = 0; i < n && i < 256; ++i) {
+        uint8_t *at = *(uint8_t **)(data + (size_t)i * NPC_SPAWN_SIZE + 0x30);
+        if (s_spawnLogged[i] || !at || !IsReadable(at, sizeof(UObjectMin)))
+          continue;
+        s_spawnLogged[i] = 1;
+        uint8_t *comp = IsReadable(at + 0x198, 8) ? *(uint8_t **)(at + 0x198) : nullptr;
+        float x = 0, y = 0, z = 0;
+        if (comp && IsReadable(comp + 0x160, 12)) {
+          x = *(float *)(comp + 0x160);
+          y = *(float *)(comp + 0x164);
+          z = *(float *)(comp + 0x168);
+        }
+        void *psCls = *(void **)(g_base + OFF_CLASSPTR_PLAYER_START);
+        bool isStart = psCls && ClassIsAncestor(((UObjectMin *)at)->Class, psCls);
+        const char *nm = NameText(((UObjectMin *)at)->Name);
+        Logf("bots: conquest NPC slot %d spawns at %s (%s%s) (%.0f, %.0f, %.0f) mode %d team %d", i, nm ? nm : "?",
+             ClassNameOf(at), isStart ? ", a player start" : "", x, y, z, isStart ? at[OFF_PS_GAME_MODE] : -1,
+             isStart ? at[OFF_PS_TEAM] : -1);
+      }
     for (int i = 0; i < n; ++i) {
       uint8_t *pawn = (uint8_t *)((tWeakGet)(g_base + RVA_WEAK_PTR_GET))(data + (size_t)i * NPC_SPAWN_SIZE + OFF_SCENE_NPC_PAWN);
       if (!pawn || !IsReadable(pawn + OFF_PAWN_CONTROLLER, 8))
@@ -4721,8 +5699,7 @@ static void NpcAiStartTick(uint8_t *gm) {
 }
 
 // ---------------------------------------------------------------------------
-// Veteran / Legendary command ship guns (on; dn_host_no_ons_gun_rows.txt turns
-// it off)
+// Veteran / Legendary command ship guns
 //
 // Operator report 2026-10-08: the command ship shoots in Recruit Onslaught
 // but not in Veteran or Legendary. Verified in the cooked files the same day:
@@ -4743,6 +5720,9 @@ static void NpcAiStartTick(uint8_t *gm) {
 // gun's mechanics. The tier's damage stays in its own projectile row.
 // GUESS: weapon02/03's own rows were copies of weapon01's. The three Blueprints
 // agree field for field, but the rows themselves are lost.
+// Since 2026-11-25 AddCommandShipGunRows puts those copies into the table's
+// JSON, so the first lookup finds them; this retry is the safety net, and its
+// "command ship gun: no weapon row" line means the rows were not added.
 #define RVA_WEAPON_GROUP_LOAD_ROW 0x518EE0
 #define OFF_WEAPON_GROUP_ROW_NAME 0x2B8
 #define OFF_WEAPON_GROUP_ROW 0x2B0
@@ -4788,7 +5768,502 @@ static void *__fastcall HookWeaponGroupLoadRow(void *group) {
 }
 
 // ---------------------------------------------------------------------------
-// Player ship physics (dn_host_ship_physics.txt)
+// Onslaught ships keep their ability slots through behaviour changes (on;
+// dn_host_no_ons_ability_slots.txt turns it off)
+//
+// Tester 2026-10-30, after the possess fix (6742c5f): "none of this works" --
+// command ships launched no jets, assault ships never rammed. Host logs
+// 2026-11-01 (Legendary, Amirani): the pawn has its four abilities and the
+// fire list its four slots right after possess, yet 549 "fail ability
+// index=0/2 : ability set to trigger inexistent pawn ability index=-1" once the
+// fighting starts. Verified in the exe:
+//   - The fire loop (0x2AA9D0, entries controller +0x860 / count +0x868, 0xD0
+//     each) takes the pawn slot from entry +0x08 as it stands while the
+//     controller's data asset (+0x710) is null (0x2AAC95); with one set it
+//     looks the slot up by the entry's class every time (0x288A10 over
+//     +0x870).
+//   - On a behaviour change the NPC tick (0x2A9300, by state +0xA38) applies
+//     a controller class's values to the controller (0x29C5F0): it copies that
+//     class default's fire list over +0x860 (0x278980), m_maxFireDistance
+//     (+0x834) and m_maxFireDistanceCreeps (+0x83C) among others, caps the
+//     classes by tier (0x2FF860) and looks the slots up (0x288A10) -- but only
+//     to build a warning; +0x08 keeps the class default's value. The
+//     command ship's parent controller, VH_ONS_AITargetH_Parent_YAICtrl_BP,
+//     cooks m_abilityIndex -1 into all four entries (the assault ship's parent
+//     too), so after the first change every slot is -1.
+// So after each application the slots are looked up again, by class, the way
+// the data-asset path does it.
+#define RVA_NPC_APPLY_CONTROL_VALUES 0x29C5F0 // .pdata entry 0x29C5F0-0x29C648 (body in chunks)
+typedef void(__fastcall *tNpcApplyControlValues)(void *ctrl, void *valuesClass);
+static tNpcApplyControlValues g_origNpcApplyControlValues = nullptr;
+
+// Onslaught assault / command ship classes, cached so the hot damage hook
+// below never looks a name up twice. kind 'H' command ship, 'M' assault ship,
+// 0 anything else; tier 0 Recruit (_Pawn_BP), 1 Veteran (_Pawn_V_BP),
+// 2 Legendary (_Pawn_L_BP).
+struct OnsClassInfo {
+  void *cls;
+  char kind;
+  int tier;
+};
+static OnsClassInfo s_onsClasses[160];
+static volatile LONG s_onsClassCount = 0;
+
+static OnsClassInfo OnsClassOf(void *cls) {
+  OnsClassInfo info = {cls, 0, 0};
+  if (!cls)
+    return info;
+  int n = (int)s_onsClassCount;
+  for (int i = 0; i < n; ++i)
+    if (s_onsClasses[i].cls == cls)
+      return s_onsClasses[i];
+  const char *name = NameText(((UObjectMin *)cls)->Name);
+  if (name && strncmp(name, "VH_ONS_AITarget", 15) == 0 && (name[15] == 'H' || name[15] == 'M')) {
+    info.kind = name[15];
+    info.tier = strstr(name, "_Pawn_L_") ? 2 : strstr(name, "_Pawn_V_") ? 1 : 0;
+  }
+  if (n < (int)(sizeof(s_onsClasses) / sizeof(s_onsClasses[0]))) {
+    s_onsClasses[n] = info;
+    s_onsClassCount = n + 1; // game thread only
+  }
+  return info;
+}
+
+// ---------------------------------------------------------------------------
+// Bots: another ship type's controller values are refused (all modes), and
+// the bot tuning of the hosted mode (mmogbrain's Game modes page).
+//
+// How a bot thinks (cooked assets + exe, 2026-11-16): a bot's AI controller
+// is a Blueprint of YNPCAIController, one per ship type and mode
+// (AIShips_<mode>_{Rec,Vet,Leg}: VH_STD_DreadMediumStandard_Behavior_...). Its
+// graph switches between sibling classes that only carry other numbers
+// (UnderFire, Flee, SkirmishShort, Escort) by queueing a behaviour whose
+// m_newControlValues names the class; NextBehaviour (0x28E340) takes the next
+// behaviour of the controller's scene entry and 0x29C5F0 copies that class's
+// default object (class +0xF8) onto the live controller, fire list included.
+//
+// 1. Refused: values of another ship family. Host logs, 2026-11-16: in 46 of
+//    the last 60 Team Deathmatch hosts the game logged
+//      "VH_TDM_SniperLightHunter_Flee_YAICtrl_BP_C: controller assigned by
+//       behavior tree does not have ability activation rules for all
+//       abilities of ship DreadnoughtMediumT4 ...: abilitiesIndexesInUse: ."
+//    -- a light sniper's flee values on dreadnoughts (about 80% of the
+//    cases), assault, support and scout ships, none of whose abilities that
+//    fire list can use. It is what the Onslaught guard below already refuses
+//    for command ships. Which queue hands a ship the sniper's behaviour is
+//    NOT traced; no controller Blueprint names a class of another family
+//    (all 450 cooked controllers checked), so a refused application is never
+//    one a Blueprint asked for. A family is the class right under
+//    VH_YAICtrl_BP_C or the native class: VH_Dread_YAICtrl_BP_C,
+//    VH_Sniper_..., VH_Assault_... . Refused only when BOTH classes have one
+//    and they differ; the ship keeps the values it has.
+//
+// 2. Tuning: three percentages for the hosted mode (GET /battle/bots?mode=,
+//    the host's -GameMode=; DN_BOT_TUNE=aim,reaction,abilities overrides it
+//    for a test host), applied to the default objects of the controller
+//    classes, which is where every spawned controller and every later change
+//    of values copies from:
+//      aim        m_shootBaseOffset (+0x8AC) and m_shootDistOffset (+0x8B0):
+//                 the miss radius is base + distance * dist (0x2B23B0), and
+//                 the same pair for the secondary weapon.
+//      reaction   m_perceptReactTimeBase/Rand, m_reacquireTargetBaseTime/
+//                 RandomTime. GUESS: meaning read from the names.
+//      abilities  m_chancePerCheck (+0xB4 of each 0xD0-byte m_fireAbilities
+//                 entry, as the struct registers it at 0x848500), capped at
+//                 100. GUESS: a percent chance per check.
+//    100/100/100 (the original game) touches nothing. Property offsets come
+//    from the engine's reflection; the two the exe was read for must match
+//    or nothing is changed.
+static int PropOffset(UObjectMin *obj, const char *name);
+#define OFF_UCLASS_DEFAULT_OBJECT 0xF8 // as 0x29C5F0 reads the values class
+#define OFF_NPC_SHOOT_BASE_OFFSET 0x8AC
+#define NPC_FIRE_ABILITY_CHANCE 0xB4
+
+// The ship family of a controller class, or nullptr (not an NPC controller,
+// or the shared base itself). Cached: a miss costs name lookups.
+static void *NpcControllerFamily(void *cls) {
+  struct Entry {
+    void *cls, *family;
+  };
+  static Entry s_cache[1024];
+  static int s_n = 0; // game thread only
+  static void *s_baseBp = nullptr;
+  if (!cls)
+    return nullptr;
+  for (int i = 0; i < s_n; ++i)
+    if (s_cache[i].cls == cls)
+      return s_cache[i].family;
+  void *npcCls = *(void **)(g_base + OFF_CLASSPTR_NPC_AI_CONTROLLER);
+  void *family = nullptr;
+  UObjectMin *c = (UObjectMin *)cls;
+  for (int depth = 0; c && npcCls && depth < 32 && IsReadable(c, OFF_USTRUCT_SUPER + 8); ++depth) {
+    UObjectMin *sup = *(UObjectMin **)((uint8_t *)c + OFF_USTRUCT_SUPER);
+    if (!sup)
+      break;
+    if (!s_baseBp && sup != npcCls && IsReadable(sup, sizeof(UObjectMin))) {
+      const char *sn = NameText(sup->Name);
+      if (sn && !strcmp(sn, "VH_YAICtrl_BP_C"))
+        s_baseBp = sup;
+    }
+    if (sup == npcCls || sup == s_baseBp) {
+      family = (c == s_baseBp) ? nullptr : c;
+      break;
+    }
+    c = sup;
+  }
+  if (s_n < (int)(sizeof(s_cache) / sizeof(s_cache[0])))
+    s_cache[s_n++] = Entry{cls, family};
+  return family;
+}
+
+struct BotTune {
+  int aim, reaction, abilities; // percent of the game's own values
+  int state;                    // 0 not asked, 1 original (nothing to do), 2 tuning, -1 layout unexpected
+  int tries;
+  int offAim[4], offReaction[4], offFire;
+  void *done[1024]; // default objects already scaled
+  int nDone, nFire;
+};
+static BotTune g_botTune = {100, 100, 100, 0, 0, {-1, -1, -1, -1}, {-1, -1, -1, -1}, -1, {}, 0, 0};
+
+static void BotTuneLoad() {
+  BotTune &t = g_botTune;
+  char env[64] = {0}, mode[32] = {0}, body[64] = {0};
+  int a = 100, r = 100, b = 100;
+  const char *from = "mmogbrain";
+  const wchar_t *cmd = GetCommandLineW();
+  const wchar_t *p = cmd ? wcsstr(cmd, L"-GameMode=") : nullptr;
+  for (int i = 0; p && i < 30 && p[10 + i] && p[10 + i] != L' '; ++i)
+    mode[i] = (p[10 + i] < 128 && (isalnum((int)p[10 + i]) || p[10 + i] == L'_')) ? (char)p[10 + i] : '_';
+  if (GetEnvironmentVariableA("DN_BOT_TUNE", env, sizeof(env)) > 0 && sscanf_s(env, "%d,%d,%d", &a, &r, &b) == 3) {
+    from = "DN_BOT_TUNE";
+  } else {
+    char path[96];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "/battle/bots?mode=%s", mode);
+    if (!mode[0] || !HttpGetLoopback(path, body, sizeof(body)) || sscanf_s(body, "%d %d %d", &a, &r, &b) != 3) {
+      if (++t.tries < 3)
+        return; // asked again on the next tick
+      Logf("bot tuning: no answer for mode \"%s\" (GET /battle/bots); the bots keep the game's own values", mode);
+      t.state = 1;
+      return;
+    }
+  }
+  auto clamp = [](int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; };
+  t.aim = clamp(a, 0, 300);
+  t.reaction = clamp(r, 10, 300);
+  t.abilities = clamp(b, 10, 500);
+  t.state = (t.aim == 100 && t.reaction == 100 && t.abilities == 100) ? 1 : 2;
+  Logf("bot tuning: aim error %d%%, reaction time %d%%, ability use %d%% (%s, mode \"%s\")%s", t.aim, t.reaction,
+       t.abilities, from, mode, t.state == 1 ? " -- the original game, nothing is changed" : "");
+}
+
+// Scales one controller class's default object, once.
+static void BotTuneDefaultObject(uint8_t *cdo) {
+  BotTune &t = g_botTune;
+  if (t.state != 2 || !cdo)
+    return;
+  for (int i = 0; i < t.nDone; ++i)
+    if (t.done[i] == cdo)
+      return;
+  if (t.nDone >= (int)(sizeof(t.done) / sizeof(t.done[0])) || !IsReadable(cdo, 0xB10))
+    return;
+  if (t.offFire < 0) { // first class: the layout, from reflection
+    static const char *kAim[4] = {"m_shootBaseOffset", "m_shootDistOffset", "m_shootSecondaryBaseOffset",
+                                  "m_shootSecondaryDistOffset"};
+    static const char *kReact[4] = {"m_perceptReactTimeBase", "m_perceptReactTimeRand", "m_reacquireTargetBaseTime",
+                                    "m_reacquireTargetRandomTime"};
+    for (int i = 0; i < 4; ++i) {
+      t.offAim[i] = PropOffset((UObjectMin *)cdo, kAim[i]);
+      t.offReaction[i] = PropOffset((UObjectMin *)cdo, kReact[i]);
+    }
+    t.offFire = PropOffset((UObjectMin *)cdo, "m_fireAbilities");
+    bool ok = t.offAim[0] == OFF_NPC_SHOOT_BASE_OFFSET && t.offAim[1] == OFF_NPC_SHOOT_BASE_OFFSET + 4 &&
+              t.offFire == OFF_NPC_FIRE_ABILITIES;
+    for (int i = 0; i < 4; ++i)
+      ok = ok && t.offAim[i] > 0 && t.offAim[i] < 0xB00 && t.offReaction[i] > 0 && t.offReaction[i] < 0xB00;
+    Logf("bot tuning: controller layout aim +0x%X +0x%X +0x%X +0x%X, reaction +0x%X +0x%X +0x%X +0x%X, fire list +0x%X%s",
+         t.offAim[0], t.offAim[1], t.offAim[2], t.offAim[3], t.offReaction[0], t.offReaction[1], t.offReaction[2],
+         t.offReaction[3], t.offFire, ok ? "" : " -- NOT the layout the exe was read for; nothing is changed");
+    if (!ok) {
+      t.state = -1;
+      return;
+    }
+  }
+  t.done[t.nDone++] = cdo;
+  auto scale = [](float *v, int pct, float cap) {
+    if (*v > 0.0f && *v < 1.0e9f) { // unset (0) and "never" sentinels stay
+      float n = *v * (float)pct / 100.0f;
+      *v = (cap > 0.0f && n > cap) ? cap : n;
+    }
+  };
+  float aimWas = *(float *)(cdo + t.offAim[0]), reactWas = *(float *)(cdo + t.offReaction[0]);
+  for (int i = 0; i < 4; ++i) {
+    scale((float *)(cdo + t.offAim[i]), t.aim, 0.0f);
+    scale((float *)(cdo + t.offReaction[i]), t.reaction, 0.0f);
+  }
+  int rules = 0;
+  uint8_t *fe = *(uint8_t **)(cdo + t.offFire);
+  int fc = *(int32_t *)(cdo + t.offFire + 8);
+  if (fe && fc > 0 && fc <= 256 && IsReadable(fe, (size_t)fc * NPC_FIRE_ABILITY_SIZE))
+    for (int i = 0; i < fc; ++i) {
+      float *chance = (float *)(fe + (size_t)i * NPC_FIRE_ABILITY_SIZE + NPC_FIRE_ABILITY_CHANCE);
+      if (*chance > 0.0f && *chance <= 100.0f) {
+        scale(chance, t.abilities, 100.0f);
+        ++rules;
+      }
+    }
+  t.nFire += rules;
+  if (t.nDone <= 12) {
+    const char *cn = IsReadable(((UObjectMin *)cdo)->Class, sizeof(UObjectMin)) ? NameText(((UObjectMin *)cdo)->Class->Name) : nullptr;
+    Logf("bot tuning: %s -- aim base %.0f -> %.0f, react base %.2f -> %.2f s, %d of %d ability rules scaled", cn ? cn : "?",
+         aimWas, *(float *)(cdo + t.offAim[0]), reactWas, *(float *)(cdo + t.offReaction[0]), rules, fc > 0 ? fc : 0);
+  }
+}
+
+// Every loaded controller class, every few seconds: the mode's bot set loads
+// with the map, long before the first bot spawns, and anything loaded later
+// is caught here or by the hook below, before its values are copied.
+static void BotTuneTick(uint8_t *gm) {
+  (void)gm;
+  BotTune &t = g_botTune;
+  if (t.state == 0)
+    BotTuneLoad();
+  if (t.state != 2)
+    return;
+  static DWORD s_last = 0;
+  DWORD now = GetTickCount();
+  if (s_last && now - s_last < 5000)
+    return;
+  s_last = now;
+  __try {
+    void *npcCls = *(void **)(g_base + OFF_CLASSPTR_NPC_AI_CONTROLLER);
+    FUObjectArrayMin *arr = GObjects();
+    if (!npcCls || !arr || !arr->Objects)
+      return;
+    int before = t.nDone;
+    for (int i = 0; i < arr->NumElements; ++i) {
+      UObjectMin *o = arr->Objects[i].Object;
+      // Default objects only (pointer checks; no name lookups in this loop).
+      if (!o || !(o->Flags & RF_CDO_OR_ARCHETYPE) || !o->Class || o->Class == npcCls ||
+          *(void **)((uint8_t *)o->Class + OFF_UCLASS_DEFAULT_OBJECT) != o || !ClassIsAncestor(o->Class, npcCls))
+        continue;
+      BotTuneDefaultObject((uint8_t *)o);
+      if (t.state != 2)
+        return;
+    }
+    if (t.nDone != before)
+      Logf("bot tuning: %d controller classes tuned so far (%d ability rules)", t.nDone, t.nFire);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("bot tuning: EXCEPTION 0x%08X while scanning controller classes; tuning stopped", GetExceptionCode());
+    t.state = -1;
+  }
+}
+
+// True when valuesClass belongs to another ship family than ctrl (logged).
+static bool RefuseForeignControlValues(void *ctrl, void *valuesClass, void *caller) {
+  __try {
+    void *own = NpcControllerFamily(((UObjectMin *)ctrl)->Class);
+    void *theirs = NpcControllerFamily(valuesClass);
+    if (!own || !theirs || own == theirs)
+      return false;
+    static volatile LONG s_refused = 0;
+    LONG n = InterlockedIncrement(&s_refused);
+    if (n <= 40 || n % 100 == 0) {
+      uint8_t *c = (uint8_t *)ctrl;
+      uint8_t *pawn = *(uint8_t **)(c + OFF_CONTROLLER_PAWN);
+      const char *vn = NameText(((UObjectMin *)valuesClass)->Name);
+      Logf("bot controller: REFUSED %s for %s flying %s (refusal %ld, caller RVA 0x%llX, scene index %d, behaviour %d) "
+           "-- another ship type's values; the ship keeps its own",
+           vn ? vn : "?", ClassNameOf(ctrl), pawn ? ClassNameOf(pawn) : "no pawn", n,
+           (unsigned long long)((uintptr_t)caller - g_base), *(int32_t *)(c + OFF_NPC_SCENE_INDEX),
+           c[OFF_NPC_BEHAVIOUR_STATE]);
+    }
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+// Only Onslaught's own assault / command ship controllers may be applied to
+// those ships. Host log 2026-11-01 (Legendary, Amirani): at 19:58, a second
+// after the game spawned one of its bots, the team 1 command ship's fire list
+// held a SNIPER controller's abilities (AB_SN_Pri_FireMode_Rapid_Ability_T5,
+// ...), every slot -1 -- it never launched a jet again, and the 549 errors
+// were its Rapid fire mode and missile entries. The application's callers:
+// NextBehaviour (0x28E340: the next behaviour of the scene entry at the
+// controller's OWN index, +0xAAC), the scene's per-entry advance (0x2685F0,
+// the entry's weak pawn), the NPC tick (states 17-19) and the SetProperties
+// node. Which one carried the sniper's class is not traced: AddNPCSpawn
+// (0x23A280) only appends, and the game's bot spawns (InternalAddNpcSpawn
+// 0x374550) take fresh entries. So a foreign class is refused and logged with
+// its caller and the ship's scene index.
+static void __fastcall HookNpcApplyControlValues(void *ctrl, void *valuesClass) {
+  void *caller = __builtin_return_address(0);
+  if (ctrl && valuesClass) {
+    __try {
+      uint8_t *pawn = *(uint8_t **)((uint8_t *)ctrl + OFF_CONTROLLER_PAWN);
+      OnsClassInfo info = pawn ? OnsClassOf(((UObjectMin *)pawn)->Class) : OnsClassInfo{};
+      const char *vn = NameText(((UObjectMin *)valuesClass)->Name);
+      if (info.kind && !(vn && strncmp(vn, "VH_ONS_AITarget", 15) == 0)) {
+        static volatile LONG s_refused = 0;
+        if (InterlockedIncrement(&s_refused) <= 40) {
+          uint8_t *c = (uint8_t *)ctrl;
+          void *loc = *(void **)(c + 0xA48); // behaviour m_location, as the callers copied it
+          const char *ln = loc ? NameText(((UObjectMin *)loc)->Name) : nullptr;
+          Logf("onslaught abilities: REFUSED %s for %s %p (caller RVA 0x%llX, scene index %d, behaviour %d, "
+               "location %s) -- it would replace the ship's own fire list",
+               vn ? vn : "?", ClassNameOf(pawn), pawn, (unsigned long long)((uintptr_t)caller - g_base),
+               *(int32_t *)(c + OFF_NPC_SCENE_INDEX), c[OFF_NPC_BEHAVIOUR_STATE], ln ? ln : "none");
+        }
+        return;
+      }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+  }
+  if (ctrl && valuesClass) {
+    if (RefuseForeignControlValues(ctrl, valuesClass, caller))
+      return;
+    // A class loaded after the last scan: tuned before its values are copied.
+    if (g_botTune.state == 2 && IsReadable((uint8_t *)valuesClass + OFF_UCLASS_DEFAULT_OBJECT, 8)) {
+      __try {
+        BotTuneDefaultObject(*(uint8_t **)((uint8_t *)valuesClass + OFF_UCLASS_DEFAULT_OBJECT));
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
+    }
+  }
+  g_origNpcApplyControlValues(ctrl, valuesClass);
+  if (!ctrl || !valuesClass)
+    return;
+  __try {
+    uint8_t *pawn = *(uint8_t **)((uint8_t *)ctrl + OFF_CONTROLLER_PAWN);
+    if (!pawn)
+      return;
+    OnsClassInfo info = OnsClassOf(((UObjectMin *)pawn)->Class);
+    if (!info.kind)
+      return;
+    int fc = *(int32_t *)((uint8_t *)ctrl + OFF_NPC_FIRE_ABILITIES + 8);
+    uint8_t *fe = *(uint8_t **)((uint8_t *)ctrl + OFF_NPC_FIRE_ABILITIES);
+    char before[64] = "", after[64] = "";
+    int nb = 0, na = 0;
+    for (int i = 0; fe && i < fc && i < 8; ++i)
+      nb += snprintf(before + nb, sizeof(before) - nb, "%s%d", i ? "," : "",
+                     *(int32_t *)(fe + (size_t)i * NPC_FIRE_ABILITY_SIZE + 8));
+    int found = ResolveNpcFireAbilities(pawn, ctrl);
+    for (int i = 0; fe && i < fc && i < 8; ++i)
+      na += snprintf(after + na, sizeof(after) - na, "%s%d", i ? "," : "",
+                     *(int32_t *)(fe + (size_t)i * NPC_FIRE_ABILITY_SIZE + 8));
+    static volatile LONG s_logged = 0;
+    if (InterlockedIncrement(&s_logged) <= 40) {
+      const char *vn = NameText(((UObjectMin *)valuesClass)->Name);
+      Logf("onslaught abilities: %s applied to %s %p (caller RVA 0x%llX) -- fire list slots %s -> %s "
+           "(%d of %d found), max fire distance %.0f",
+           vn ? vn : "?", ClassNameOf(pawn), pawn, (unsigned long long)((uintptr_t)caller - g_base),
+           before[0] ? before : "none", after[0] ? after : "none", found, fc, *(float *)((uint8_t *)ctrl + 0x834));
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("onslaught abilities: EXCEPTION 0x%08X after applying controller values", GetExceptionCode());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Command ship gun damage, measured (on; dn_host_no_ons_gun_log.txt turns the
+// log off -- the hook itself stays, for the fair-play damage check)
+//
+// Tester 2026-10-30: "Legendary Command Ship hits way weaker now. Though it
+// may have longer range of around 5km, while before it was about 3km?" The
+// cooked data says the opposite of weaker: the three tiers' guns differ only
+// in their projectile rows, 400/200/100 (Recruit), 700/300/150 (Veteran),
+// 1000/500/200 (Legendary) for the high / medium / low bands, high up to
+// 6000 units and medium up to 12000 (DN_Projectile_OTS_DT); the controller
+// fires out to m_maxFireDistance, 20000 by the native default (ctor 0x276EA0)
+// since neither command ship controller Blueprint overrides it. Which of the
+// gun's two rows (weapon row 75 flat, projectile row as above) the host
+// applies is not settled statically, so this measures it: every hit a
+// command ship lands, through YPawn::TakeDamage (0x59BAF0; float damage,
+// FDamageEvent&, instigating controller, damage causer -> damage dealt), is
+// summed per tier, victim kind and distance band, and logged every 30 s.
+#define RVA_PAWN_TAKE_DAMAGE 0x59BAF0
+typedef float(__fastcall *tPawnTakeDamage)(void *pawn, float damage, void *evt, void *instigator, void *causer);
+static tPawnTakeDamage g_origPawnTakeDamage = nullptr;
+static bool g_onsGunLog = true; // dn_host_no_ons_gun_log.txt clears it
+
+struct OnsGunBand {
+  int hits;
+  double asked, dealt;
+};
+static OnsGunBand s_onsGun[3][2][3]; // tier, victim (0 player ship, 1 other), band (<6000, <12000, beyond)
+static float s_onsGunMaxDist[3];
+static ULONGLONG s_onsGunNextLog = 0;
+
+static void FlushOnsGunLog() {
+  static const char *tiers[3] = {"Recruit", "Veteran", "Legendary"};
+  for (int t = 0; t < 3; ++t)
+    for (int v = 0; v < 2; ++v) {
+      OnsGunBand *b = s_onsGun[t][v];
+      int hits = b[0].hits + b[1].hits + b[2].hits;
+      if (!hits)
+        continue;
+      char buf[256];
+      int n = 0;
+      static const char *bands[3] = {"<6000", "6000-12000", ">12000"};
+      for (int k = 0; k < 3; ++k)
+        if (b[k].hits)
+          n += snprintf(buf + n, sizeof(buf) - n, " %s: %d hits, avg %.0f asked / %.0f dealt;", bands[k],
+                        b[k].hits, b[k].asked / b[k].hits, b[k].dealt / b[k].hits);
+      Logf("onslaught gun: %s command ship -> %s, %d hits in 30 s --%s max distance %.0f", tiers[t],
+           v == 0 ? "player ships" : "AI ships", hits, buf, s_onsGunMaxDist[t]);
+    }
+  memset(s_onsGun, 0, sizeof(s_onsGun));
+  memset(s_onsGunMaxDist, 0, sizeof(s_onsGunMaxDist));
+}
+
+static void DamageCheckHit(void *victimPawn, float asked, float dealt, void *instigator);
+
+static float __fastcall HookPawnTakeDamage(void *pawn, float damage, void *evt, void *instigator, void *causer) {
+  float dealt = g_origPawnTakeDamage(pawn, damage, evt, instigator, causer);
+  if (pawn)
+    DamageCheckHit(pawn, damage, dealt, instigator); // fair-play damage counters
+  if (!g_onsGunLog || !instigator || !pawn)
+    return dealt;
+  __try {
+    uint8_t *shooter = *(uint8_t **)((uint8_t *)instigator + OFF_CONTROLLER_PAWN);
+    if (!shooter)
+      return dealt;
+    OnsClassInfo info = OnsClassOf(((UObjectMin *)shooter)->Class);
+    if (info.kind != 'H')
+      return dealt;
+    float a[3], b[3];
+    uint8_t *ca = *(uint8_t **)(shooter + OFF_ACTOR_ROOT_COMPONENT);
+    uint8_t *cb = *(uint8_t **)((uint8_t *)pawn + OFF_ACTOR_ROOT_COMPONENT);
+    float dist = -1.0f;
+    if (ca && cb) {
+      memcpy(a, ca + OFF_COMP_WORLD_LOC, sizeof(a));
+      memcpy(b, cb + OFF_COMP_WORLD_LOC, sizeof(b));
+      dist = sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+    }
+    void *victimCtrl = *(void **)((uint8_t *)pawn + OFF_PAWN_CONTROLLER);
+    int v = victimCtrl && strstr(ClassNameOf(victimCtrl), "PlayerCtrl") ? 0 : 1;
+    int band = dist < 6000.0f ? 0 : dist < 12000.0f ? 1 : 2;
+    OnsGunBand &g = s_onsGun[info.tier][v][band];
+    g.hits++;
+    g.asked += damage;
+    g.dealt += dealt;
+    if (dist > s_onsGunMaxDist[info.tier])
+      s_onsGunMaxDist[info.tier] = dist;
+    ULONGLONG now = GetTickCount64();
+    if (!s_onsGunNextLog)
+      s_onsGunNextLog = now + 30000;
+    else if (now >= s_onsGunNextLog) {
+      s_onsGunNextLog = now + 30000;
+      FlushOnsGunLog();
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+  return dealt;
+}
+
+// ---------------------------------------------------------------------------
+// Player ship physics
 //
 // Verified 2026-09-24 (disassembly + live memory while the operator flew):
 //   - Ship inputs reach the host (ServerUpdateThrottle/Steering/VerticalState
@@ -4995,7 +6470,7 @@ static void __fastcall HookClientSetPlayerRestrictions(
 // ClientApplyRespawnFilter re-entrancy guard (not switchable)
 //
 // THE end-of-match stack overflow (~40% of matches, ~3 ms after EndMatch).
-// Found 2026-09-29 by the stack probe below, which caught the cycle live:
+// Found 2026-09-29 by a stack probe (since removed), which caught the cycle live:
 //
 //   0x28D6FB -> 0x5E5107 -> 0x41723D -> 0x744B7C -> 0xD1878B -> 0xD5B430 ->
 //   0xD5B2A4 -> 0x28D6FB -> ...        (862 repetitions in 512 KB of stack)
@@ -5036,254 +6511,10 @@ static void __fastcall HookClientApplyRespawnFilter(void *self, void *filter) {
 }
 
 // ---------------------------------------------------------------------------
-// End-of-match stack probe (DIAGNOSTIC, opt-in since 2026-10-24:
-// dn_host_stack_probe.txt / DN_HOST_STACK_PROBE=1; the crash handler below
-// stays on unless dn_host_no_stack_probe.txt / DN_HOST_NO_STACK_PROBE=1)
-//
-// The host overflows its stack in about 40% of matches, ~3 ms after EndMatch
-// starts ("Match over event" -> music reset -> EXCEPTION_STACK_OVERFLOW; 5 of
-// 12 matches on 2026-09-29). Neither Wine nor the game logs a backtrace, and
-// the restrictions guard above did not stop it, so the recursing function is
-// unknown. This finds it: the local-controller restrictions RPC fires on the
-// game thread right before every overflow, so it arms a watcher for 5 s. The
-// watcher repeatedly suspends the game thread and reads its RSP; once the stack
-// is PROBE_DEPTH deeper than at arm time, it scans the stack above RSP for
-// values inside the exe's code section, counts them, and writes the most
-// frequent ones -- the return addresses of the recursion -- as RVAs.
-//
-// While the game thread is suspended nothing here touches the C runtime or the
-// heap (the thread may hold their locks): wsprintfA into static buffers and a
-// raw WriteFile to dn_host_stackprobe.log beside the exe.
-#define PROBE_DEPTH (768 * 1024)
-#define PROBE_SCAN (512 * 1024)
-#define PROBE_SLOTS 4096
-static HANDLE g_probeTarget = nullptr;
-static volatile LONG g_probeArmed = 0;
-static volatile DWORD g_probeUntil = 0;
-static uintptr_t g_probeBaseline = 0;
-static uintptr_t g_textLo = 0, g_textHi = 0;
-static uint64_t g_probeKeys[PROBE_SLOTS];
-static uint32_t g_probeCounts[PROBE_SLOTS];
-static char g_probeLine[512];
-static HANDLE g_probeFile = INVALID_HANDLE_VALUE;
-static bool SwitchOn(const char *envName, const char *markerFile);
-
-static void ProbeWrite(const char *text) {
-  if (g_probeFile == INVALID_HANDLE_VALUE)
-    return;
-  DWORD n = 0;
-  WriteFile(g_probeFile, text, (DWORD)lstrlenA(text), &n, nullptr);
-}
-
-static void ProbeScanAndReport(uintptr_t rsp, uintptr_t rip) {
-  memset(g_probeKeys, 0, sizeof(g_probeKeys));
-  memset(g_probeCounts, 0, sizeof(g_probeCounts));
-  uint32_t candidates = 0;
-  // Every page is checked before it is read, the FIRST one included: the probe
-  // can fire just as the thread reaches the bottom of its stack, where RSP sits
-  // on the guard page -- reading it faulted this thread and took the host down
-  // (21:45:42 on 2026-09-29, "Unhandled page fault on read access to
-  // 00007FFFFE100000", thread = the probe). Guard / no-access pages end the scan.
-  uintptr_t readableTo = 0;
-  for (uintptr_t p = rsp; p < rsp + PROBE_SCAN; p += 8) {
-    if (p >= readableTo) {
-      MEMORY_BASIC_INFORMATION mbi;
-      if (!VirtualQuery((void *)p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-          (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
-        break;
-      readableTo = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-    }
-    uint64_t v;
-    __try {
-      v = *(uint64_t *)p;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      break;
-    }
-    if (v < g_textLo || v >= g_textHi)
-      continue;
-    candidates++;
-    uint32_t h = (uint32_t)((v * 0x9E3779B97F4A7C15ull) >> 52) & (PROBE_SLOTS - 1);
-    for (int i = 0; i < PROBE_SLOTS; ++i, h = (h + 1) & (PROBE_SLOTS - 1)) {
-      if (g_probeKeys[h] == v || g_probeKeys[h] == 0) {
-        g_probeKeys[h] = v;
-        g_probeCounts[h]++;
-        break;
-      }
-    }
-  }
-  wsprintfA(g_probeLine,
-            "stack probe: game thread is %u KB deeper than at match end; rip RVA 0x%X; "
-            "%u code addresses in the top %u KB of stack. Most frequent (RVA x count):\r\n",
-            (unsigned)((g_probeBaseline - rsp) / 1024),
-            (unsigned)(rip >= g_base ? rip - g_base : 0), candidates, PROBE_SCAN / 1024);
-  ProbeWrite(g_probeLine);
-  for (int rank = 0; rank < 24; ++rank) {
-    int best = -1;
-    for (int i = 0; i < PROBE_SLOTS; ++i)
-      if (g_probeCounts[i] && (best < 0 || g_probeCounts[i] > g_probeCounts[best]))
-        best = i;
-    if (best < 0)
-      break;
-    wsprintfA(g_probeLine, "  0x%X x %u\r\n", (unsigned)(g_probeKeys[best] - g_base),
-              g_probeCounts[best]);
-    ProbeWrite(g_probeLine);
-    g_probeCounts[best] = 0;
-  }
-}
-
-static DWORD WINAPI StackProbeThread(LPVOID) {
-  for (;;) {
-    if (!g_probeArmed) {
-      Sleep(20);
-      continue;
-    }
-    if ((LONG)(GetTickCount() - g_probeUntil) >= 0) {
-      g_probeArmed = 0;
-      continue;
-    }
-    if (SuspendThread(g_probeTarget) == (DWORD)-1) {
-      g_probeArmed = 0;
-      continue;
-    }
-    CONTEXT ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.ContextFlags = CONTEXT_CONTROL;
-    if (GetThreadContext(g_probeTarget, &ctx) && g_probeBaseline > ctx.Rsp &&
-        g_probeBaseline - ctx.Rsp > PROBE_DEPTH) {
-      ProbeScanAndReport((uintptr_t)ctx.Rsp, (uintptr_t)ctx.Rip);
-      g_probeArmed = 0;
-    }
-    ResumeThread(g_probeTarget);
-    SwitchToThread();
-  }
-}
-
-// The exe's code range and the raw output file, shared by the stack probe and
-// the crash handler below. Safe to call more than once.
-static void InitProbeOutput() {
-  if (g_textLo)
-    return;
-  IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)g_base;
-  IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(g_base + dos->e_lfanew);
-  g_textLo = g_base + nt->OptionalHeader.BaseOfCode;
-  g_textHi = g_textLo + nt->OptionalHeader.SizeOfCode;
-  char path[MAX_PATH];
-  DWORD len = GetModuleFileNameA(nullptr, path, MAX_PATH);
-  while (len > 0 && path[len - 1] != '\\' && path[len - 1] != '/')
-    --len;
-  lstrcpyA(path + len, "dn_host_stackprobe.log");
-  g_probeFile = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-}
-
-// ---------------------------------------------------------------------------
-// Host crash handler (DIAGNOSTIC; same switch as the stack probe)
-//
-// The second host crash: "Unhandled Exception: EXCEPTION_ACCESS_VIOLATION
-// reading address 0xfffffff8" MID-match (3-5 min in), then the engine's crash
-// handler exits with status 3 -- 7 matches on 2026-09-28/29, 5 of them
-// identical. The engine's report lists frames without addresses and Wine logs
-// none, so the faulting code is unknown. A vectored handler sees the exception
-// first: for an access violation or stack overflow whose RIP is inside the
-// exe's code, it writes the fault RVA, the address read, and the exe code
-// addresses found on the stack above RSP in order (a rough call chain), to
-// dn_host_stackprobe.log. Faults in wer.dll itself (the IsReadable probes)
-// are not in the exe and are skipped. It only observes: always
-// EXCEPTION_CONTINUE_SEARCH. At most 4 reports per process.
-static volatile LONG g_crashReports = 0;
-static char g_crashLine[256];
-
-static LONG CALLBACK HostCrashHandler(EXCEPTION_POINTERS *ep) {
-  DWORD code = ep->ExceptionRecord->ExceptionCode;
-  if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW)
-    return EXCEPTION_CONTINUE_SEARCH;
-  uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
-  if (rip < g_textLo || rip >= g_textHi)
-    return EXCEPTION_CONTINUE_SEARCH;
-  if (InterlockedIncrement(&g_crashReports) > 4)
-    return EXCEPTION_CONTINUE_SEARCH;
-  uintptr_t addr = ep->ExceptionRecord->NumberParameters >= 2
-                       ? (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1]
-                       : 0;
-  uintptr_t rsp = (uintptr_t)ep->ContextRecord->Rsp;
-  wsprintfA(g_crashLine, "crash: %s at RVA 0x%X, address 0x%I64X, thread %u. Stack chain (RVA):\r\n",
-            code == EXCEPTION_STACK_OVERFLOW ? "STACK OVERFLOW" : "ACCESS VIOLATION",
-            (unsigned)(rip - g_base), (unsigned long long)addr, (unsigned)GetCurrentThreadId());
-  ProbeWrite(g_crashLine);
-  // Registers often hold the object that was null; worth a line.
-  CONTEXT *c = ep->ContextRecord;
-  wsprintfA(g_crashLine, "  rax=%I64X rbx=%I64X rcx=%I64X rdx=%I64X rsi=%I64X rdi=%I64X\r\n",
-            c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi);
-  ProbeWrite(g_crashLine);
-  // Separate line: both in one would be up to 298 chars in this 256-byte
-  // buffer (wsprintfA does not bound it). r8-r15 from PR #80.
-  wsprintfA(g_crashLine, "  r8=%I64X r9=%I64X r10=%I64X r11=%I64X r12=%I64X r13=%I64X r14=%I64X r15=%I64X\r\n",
-            c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
-  ProbeWrite(g_crashLine);
-  int shown = 0;
-  uintptr_t limit = rsp + (code == EXCEPTION_STACK_OVERFLOW ? 4096 : 65536);
-  uintptr_t readableTo = 0;
-  for (uintptr_t p = rsp; p < limit && shown < 40; p += 8) {
-    if (p >= readableTo) {
-      MEMORY_BASIC_INFORMATION mbi;
-      if (!VirtualQuery((void *)p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-          (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        break;
-      readableTo = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-    }
-    uint64_t v = *(uint64_t *)p;
-    if (v >= g_textLo && v < g_textHi) {
-      wsprintfA(g_crashLine, "  0x%X\r\n", (unsigned)(v - g_base));
-      ProbeWrite(g_crashLine);
-      shown++;
-    }
-  }
-  return EXCEPTION_CONTINUE_SEARCH;
-}
-
-static void InstallHostCrashHandler() {
-  if (SwitchOn("DN_HOST_NO_STACK_PROBE", "dn_host_no_stack_probe.txt"))
-    return;
-  InitProbeOutput();
-  if (AddVectoredExceptionHandler(1, HostCrashHandler))
-    Logf("crash handler: installed; access violations / stack overflows in the exe "
-         "are written to dn_host_stackprobe.log");
-}
-
-// Called on the game thread at match end (the restrictions RPC hook).
-static void ArmStackProbe() {
-  static int s_state = -1; // -1 unknown, 0 off, 1 on
-  if (s_state < 0) {
-    // Opt-in since 2026-10-24: the watcher suspends/resumes the game thread
-    // back to back for the whole 5 s, which under Wine starves it -- every
-    // match end froze for 5.0 s ("UNetDriver::TickDispatch: Very long time
-    // between ticks. DeltaTime: 5.01", 13 of 16 matches that day; clients saw
-    // 1-2 s before the victory/defeat screen). The overflow it hunted is fixed
-    // (ClientApplyRespawnFilter guard above).
-    s_state = SwitchOn("DN_HOST_STACK_PROBE", "dn_host_stack_probe.txt") &&
-                      !SwitchOn("DN_HOST_NO_STACK_PROBE", "dn_host_no_stack_probe.txt")
-                  ? 1
-                  : 0;
-    if (s_state) {
-      InitProbeOutput();
-      if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
-                           &g_probeTarget, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0) ||
-          !CreateThread(nullptr, 0, StackProbeThread, nullptr, 0, nullptr)) {
-        s_state = 0;
-        Logf("stack probe: could not start (thread handle or watcher thread)");
-      } else {
-        Logf("stack probe: armed on the game thread; a deep stack in the next 5 s is "
-             "written to dn_host_stackprobe.log");
-      }
-    }
-  }
-  if (!s_state)
-    return;
-  volatile char here = 0;
-  g_probeBaseline = (uintptr_t)&here;
-  g_probeUntil = GetTickCount() + 5000;
-  g_probeArmed = 1;
-}
+// The end-of-match stack probe and the host crash handler that lived here
+// were removed 2026-11-01. Both were off on the live hosts since 2026-10-08
+// (the probe preceded two host crashes, 09:50 TDM and 12:06 PodTDM); the
+// probe had done its job, finding the ClientAddAchievement loop above.
 
 #define RVA_CLIENT_SET_PLAYER_RESTRICTIONS_RPC 0x5E5B80
 static tClientSetPlayerRestrictions g_origClientSetPlayerRestrictionsRPC = nullptr;
@@ -5300,7 +6531,6 @@ static void __fastcall HookClientSetPlayerRestrictionsRPC(
     local = false;
   }
   if (local) {
-    ArmStackProbe(); // the overflow follows within milliseconds when it happens
     static volatile LONG s_logged = 0;
     if (InterlockedIncrement(&s_logged) <= 3)
       Logf("restrictions: skipped the ClientSetPlayerRestrictions RPC to the host's "
@@ -5312,7 +6542,7 @@ static void __fastcall HookClientSetPlayerRestrictionsRPC(
 }
 
 // ---------------------------------------------------------------------------
-// End-of-match screen (on unless dn_host_no_eom_stats.txt / DN_HOST_NO_EOM_STATS=1)
+// End-of-match screen
 //
 // Verified 2026-09-25 from a client log + the exe: the client's end-of-match
 // stage graph runs Init -> FadeToBlack -> UnloadSublevels -> LoadLevel ->
@@ -5363,8 +6593,7 @@ static void *FindFunctionSafe(void *obj, uint64_t name) {
 }
 
 // ---------------------------------------------------------------------------
-// Match result -> mmogbrain (on unless dn_host_no_match_result.txt /
-// DN_HOST_NO_MATCH_RESULT=1)
+// Match result -> mmogbrain
 //
 // Added 2026-09-26. The original backend paid XP and credits from a result the
 // server build reported; nothing in this exe does, so no match ever paid
@@ -5387,6 +6616,9 @@ static void *FindFunctionSafe(void *obj, uint64_t name) {
 #define OFF_PRI_ASSISTS 0x858
 #define OFF_PRI_DAMAGE_WEAPONS 0x908
 #define OFF_PRI_DAMAGE_ABILITIES 0x90C
+#define OFF_PRI_DAMAGE_RECEIVED 0x910     // m_totalDamageReceived (SDK)
+#define OFF_PRI_RAW_DAMAGE_RECEIVED 0x918 // m_rawDamageReceivedTotal (SDK)
+#define OFF_PRI_SHIELD_DAMAGE_RECEIVED 0x920 // m_totalDamageReceivedOnShield (SDK)
 #define OFF_PRI_TEAM 0x940
 // Statistics screen figures (2026-10-15), from the SDK dump like the rest:
 // m_score IntProperty, m_totalHealingDone FloatProperty. NOT verified live.
@@ -5475,10 +6707,9 @@ static bool MatchIDFromCommandLine(char *out, size_t outLen) {
 static int s_round = 0;
 
 static void WriteEomRewards(uint8_t *pri, const char *body, const char *match);
-static bool RewardsScreenEnabled();
 
 // ---------------------------------------------------------------------------
-// Original match XP (on; dn_host_no_event_xp.txt turns it off)
+// Original match XP
 //
 // mmogbrain now serves the ORIGINAL scoring table (the operator's datamine of
 // the 1.11.1 / 1.12.0 tables, data/scoring/ScoringTable.json), XP and credits
@@ -5514,8 +6745,7 @@ static EventTotals g_eventTotals[128] = {};
 static SRWLOCK g_eventTotalsLock = SRWLOCK_INIT;
 
 // ---------------------------------------------------------------------------
-// Ribbons announced in the match (on; dn_host_no_live_ribbons.txt /
-// DN_HOST_NO_LIVE_RIBBONS=1 turns it off). Added 2026-10-15.
+// Ribbons announced in the match. Added 2026-10-15.
 //
 // A ribbon never showed during a match (operator: "ribbons dont get rewarded
 // in matches"), although mmogbrain awards them from ev= after it. The host's
@@ -5550,19 +6780,8 @@ struct RibbonRule {
   int n, score, xp, credits;
 };
 static RibbonRule g_ribbonRules[SCORING_EVENT_COUNT] = {};
-static bool SwitchOn(const char *envName, const char *markerFile);
-
-static bool LiveRibbonsEnabled() {
-  static int s_on = -1;
-  if (s_on < 0)
-    s_on = SwitchOn("DN_HOST_NO_LIVE_RIBBONS", "dn_host_no_live_ribbons.txt") ? 0 : 1;
-  return s_on == 1;
-}
-
 // The ribbon rows for the match's scoring mode, from mmogbrain.
 static void LoadRibbonRules(const wchar_t *mode) {
-  if (!LiveRibbonsEnabled())
-    return;
   char m[24] = {0}, path[96], body[4096];
   for (int i = 0; i < 20 && mode && mode[i]; ++i)
     m[i] = (mode[i] < 128 && (isalnum((int)mode[i]) || mode[i] == L'_')) ? (char)mode[i] : '_';
@@ -5591,7 +6810,7 @@ static void LoadRibbonRules(const wchar_t *mode) {
 
 // Sends one ribbon (type-2 achievement) for event to the player owning pri.
 static void SendRibbonAchievement(void *pri, uint32_t event) {
-  if (!LiveRibbonsEnabled() || event >= SCORING_EVENT_COUNT || g_ribbonRules[event].n <= 0)
+  if (event >= SCORING_EVENT_COUNT || g_ribbonRules[event].n <= 0)
     return;
   __try {
     uint8_t *p = (uint8_t *)pri;
@@ -5626,8 +6845,7 @@ static void MaybeAnnounceRibbon(void *pri, uint32_t event, unsigned count) {
     SendRibbonAchievement(pri, event);
 }
 
-// The in-match ribbon popup (on; dn_host_no_ribbon_popup.txt /
-// DN_HOST_NO_RIBBON_POPUP=1 turns it off). Added 2026-10-16.
+// The in-match ribbon popup. Added 2026-10-16.
 //
 // ClientAddAchievement (above) only files the ribbon into the client's
 // scoring component list (the client's +0x350 is 0x4171E0 itself: type 2 ->
@@ -5654,13 +6872,6 @@ static void MaybeAnnounceRibbon(void *pri, uint32_t event, unsigned count) {
 // +0xC m_eventScore, +0x10 m_ribbonScore, +0x14 m_eventReward,
 // +0x18 m_ribbonReward, +0x1C m_eventCredits, +0x20 m_ribbonCredits,
 // +0x24 m_visibility, +0x28 m_requiresHUDUpdate.
-static bool RibbonPopupEnabled() {
-  static int s_on = -1;
-  if (s_on < 0)
-    s_on = SwitchOn("DN_HOST_NO_RIBBON_POPUP", "dn_host_no_ribbon_popup.txt") ? 0 : 1;
-  return s_on == 1;
-}
-
 static bool g_scoreProbeOn = false;
 static void __fastcall HookAssignScoringReward(void *pri, int32_t *reward) {
   bool tracked = false, ribbon = false;
@@ -5690,9 +6901,9 @@ static void __fastcall HookAssignScoringReward(void *pri, int32_t *reward) {
           count = ++slot->counts[event];
       }
       ReleaseSRWLockExclusive(&g_eventTotalsLock);
-      ribbon = LiveRibbonsEnabled() && event < SCORING_EVENT_COUNT && count > 0 &&
+      ribbon = event < SCORING_EVENT_COUNT && count > 0 &&
                g_ribbonRules[event].n > 0 && count % (unsigned)g_ribbonRules[event].n == 0;
-      if (ribbon && RibbonPopupEnabled()) {
+      if (ribbon) {
         ((uint8_t *)reward)[0x04] = 1;
         reward[4] = g_ribbonRules[event].score;
         ((uint8_t *)reward)[0x28] = 1;
@@ -5719,8 +6930,7 @@ static void __fastcall HookAssignScoringReward(void *pri, int32_t *reward) {
     }
     if (ribbon) {
       SendRibbonAchievement(pri, event);
-      if (RibbonPopupEnabled())
-        Logf("ribbons: event %u -> ribbon popup (ClientEventResult m_ribbonAchieved, ribbon score %d)",
+      Logf("ribbons: event %u -> ribbon popup (ClientEventResult m_ribbonAchieved, ribbon score %d)",
              event, g_ribbonRules[event].score);
     }
   } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -5773,9 +6983,13 @@ static bool TakeEventTotals(void *pri, int64_t *xp, int64_t *credits, int *event
   return found;
 }
 
+static void TakeFairPlayChecks(const char *pid, uint8_t *pc, uint8_t *pri, char *path, size_t pathLen);
+
 static void ReportMatchResult(void *orbitComp) {
-  char pid[80], match[96], path[3584], body[2048];
-  uint8_t *priOut = nullptr;
+  // body: 8 KB since 2026-11-24 -- the hero lists (hero_*_xp_pools) come on
+  // top of a fleet of up to 64 ids and the elite allies' names.
+  char pid[80], match[96], path[3584], body[8192];
+  uint8_t *priOut = nullptr, *pcOut = nullptr;
   int kills = 0, deaths = 0, assists = 0, team = 0, result = 0, score = 0;
   const char *teamSource = "none";
   float damage = 0, healing = 0;
@@ -5796,6 +7010,7 @@ static void ReportMatchResult(void *orbitComp) {
       return;
     }
     priOut = pri;
+    pcOut = pc;
     kills = *(int32_t *)(pri + OFF_PRI_KILLS);
     deaths = *(int32_t *)(pri + OFF_PRI_DEATHS);
     assists = *(int32_t *)(pri + OFF_PRI_ASSISTS);
@@ -5862,7 +7077,7 @@ static void ReportMatchResult(void *orbitComp) {
   if (priOut)
     SendRibbonAchievement(priOut, SCORING_EVENT_MATCH_END);
   // MVP: the highest match score among the players (see AddScoringEvent).
-  if (priOut && EomRibbonsEnabled()) {
+  if (priOut) {
     __try {
       uint8_t *gs = GameStateForPRI(priOut);
       if (gs && IsReadable(gs + 0x470, 16)) { // AGameState::PlayerArray (SDK)
@@ -5913,8 +7128,11 @@ static void ReportMatchResult(void *orbitComp) {
     size_t pl = strlen(path);
     _snprintf_s(path + pl, sizeof(path) - pl, _TRUNCATE, "&score=%d&heal=%d&ct=%s", score, (int)healing, ct);
   }
+  // Fair-play checks: speed and damage counters (see TakeFairPlayChecks).
+  if (priOut)
+    TakeFairPlayChecks(pid, pcOut, priOut, path, sizeof(path));
   bool ok = HttpGetLoopback(path, body, sizeof(body));
-  if (ok && priOut && RewardsScreenEnabled())
+  if (ok && priOut)
     WriteEomRewards(priOut, body, match);
   for (char *c = body; *c; ++c)
     if (*c == '\n') *c = ' ';
@@ -5928,7 +7146,7 @@ static void ReportMatchResult(void *orbitComp) {
 }
 
 // ---------------------------------------------------------------------------
-// End-of-match rewards screen (on; dn_host_no_eom_rewards.txt turns it off)
+// End-of-match rewards screen
 //
 // The screen was empty although mmogbrain pays: the client reads its rewards
 // from two structures that only the missing server build ever filled and
@@ -5938,7 +7156,9 @@ static void ReportMatchResult(void *orbitComp) {
 // Verified from the exe's reflection data (2026-09-28):
 //
 //   PRI +0x800  m_creditsInfo  FYCreditsInfo (0x28):  +0x00 m_credits
-//               TArray<int32> per EYXPPoolType, +0x10 m_finalized, +0x18
+//               TArray<int32> per EYCreditsPoolType (NOT EYXPPoolType: RankUp
+//               0, Scoring 1, ...; mmogbrain sends that order since
+//               2026-11-14), +0x10 m_finalized, +0x18
 //               m_battleID FString. Checked at PRI+0x810.
 //   PRI +0x930  -> the XP manager; +0xF8 m_matchXPInfo FYMatchXPInfo (0x38):
 //               +0x00 m_freeXP TArray<int32> per pool, +0x10 m_shipsXP
@@ -5959,16 +7179,18 @@ static void ReportMatchResult(void *orbitComp) {
 #define OFF_PRI_XP_MANAGER 0x930
 #define OFF_XPM_MATCH_XP 0xF8
 #define REWARD_POOLS 13
-#define MAX_FLEET_SHIPS 16
+// A fleet can hold far more than 16 ships: 4 fleets on the server held 19 to
+// 27 on 2026-11-16 (fleet positions up to 47). With a cap of 16 the ships
+// past it got no XP entry, and the client's rewards screen reported "Free XP
+// pools for heroship were not gathered correctly" / "Ship XP pools were not
+// gathered correctly" for exactly those ship ids (client reports 2026-11-15
+// and -16: a Legendary fleet of 19, mmogbrain sent 19 ids, the mod kept 16,
+// the 3 reported ids were the 3 dropped). 64 x up to 10 digits fits v[1024].
+#define MAX_FLEET_SHIPS 64
 #define RVA_OPERATOR_NEW 0xE02DE0 // operator new(size) -> FMemory::Malloc
 
 typedef void *(__fastcall *tOperatorNew)(size_t size);
 
-static bool SwitchOn(const char *envName, const char *markerFile);
-
-static bool RewardsScreenEnabled() {
-  return !SwitchOn("DN_HOST_NO_EOM_REWARDS", "dn_host_no_eom_rewards.txt");
-}
 
 #define RVA_ACTOR_FLUSH_NET_DORMANCY 0x171C000
 #define VT_ACTOR_FORCE_NET_UPDATE 0x580
@@ -5990,8 +7212,137 @@ static int PushActorNow(void *actor) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Rewards screen booster lines (added 2026-11-14)
+//
+// The client builds the screen's booster lines itself (UYEndOfMatchDataManager
+// 0x345980 / 0x3456B0, GatherEomReward 0x340C40): a line (Win Bonus, First Win
+// of the Day, Elite Status, Elite from Team, Battle Ready) is counted and
+// labelled only when that booster's id is in PRI+0x7B8, and the Elite from
+// Team percentage is multiplied by the number of names in PRI+0x790 (count at
+// +0x798). Both are native PRI fields that only two client RPCs on the PRI
+// write -- verified from their bodies, which the PRI vtable 0x2FD3C68 holds
+// at the slots right after ClientSetTopPlayerMatchStats (0x6A8):
+//
+//   ClientSetActiveBoosterIDs(TArray<int32>)   slot 0x6B0, body 0x5B01F0:
+//       add rcx, 0x7B8; jmp TArray<int32> assign 0x1CF3240
+//   ClientSetEliteSharePlayers(TArray<FString>) slot 0x6B8, body 0x5B0230:
+//       add rcx, 0x790; jmp TArray<FString> assign 0x21F560
+//
+// Nothing in this exe sends them (the server build did). mmogbrain answers
+// /battle/result with booster_ids= (the boosters the result earned) and
+// elite_share= (the elite allies' names, comma-separated; an empty entry
+// still counts). Sent like ClientSetTopPlayerMatchStats: FindFunctionChecked
+// on the PRI with the FName globals the static initialisers fill (0xCD9C6 /
+// 0xCDA26: lea rcx -> 0x3E102B8 / 0x3E102D0, jmp FName ctor), then
+// ProcessEvent. The parms are ours and read-only to the engine.
+// ---------------------------------------------------------------------------
+#define RVA_FNAME_CLIENT_SET_ACTIVE_BOOSTER_IDS 0x3E102B8
+#define RVA_FNAME_CLIENT_SET_ELITE_SHARE_PLAYERS 0x3E102D0
+#define MAX_BOOSTER_IDS 8
+#define MAX_ELITE_SHARE 40
+
+static void SendBoosterRPCs(uint8_t *pri, const char *body) {
+  char v[640];
+  int32_t ids[MAX_BOOSTER_IDS] = {};
+  if (!FieldValue(body, "booster_ids", v, sizeof(v))) {
+    Logf("eom boosters: mmogbrain sent no booster_ids (older mmogbrain?); booster lines stay hidden");
+    return;
+  }
+  int nIds = v[0] ? ParseInts(v, ids, MAX_BOOSTER_IDS) : 0;
+
+  static wchar_t names[MAX_ELITE_SHARE][48];
+  static FStringMin share[MAX_ELITE_SHARE];
+  int nShare = 0;
+  if (FieldValue(body, "elite_share", v, sizeof(v)) && v[0]) {
+    for (const char *c = v; c && nShare < MAX_ELITE_SHARE;) {
+      const char *e = strchr(c, ',');
+      int len = e ? (int)(e - c) : (int)strlen(c);
+      char one[96];
+      if (len >= (int)sizeof(one))
+        len = (int)sizeof(one) - 1;
+      memcpy(one, c, (size_t)len);
+      one[len] = 0;
+      int wl = MultiByteToWideChar(CP_UTF8, 0, one, -1, names[nShare], 48);
+      if (wl <= 0) {
+        names[nShare][0] = 0;
+        wl = 1;
+      }
+      share[nShare] = {names[nShare], wl, wl};
+      ++nShare;
+      c = e ? e + 1 : nullptr;
+    }
+  }
+  __try {
+    tFindFunctionChecked find = (tFindFunctionChecked)(g_base + RVA_FIND_FUNCTION_CHECKED);
+    void **vt = *(void ***)pri;
+    void *fn = find(pri, *(uint64_t *)(g_base + RVA_FNAME_CLIENT_SET_ACTIVE_BOOSTER_IDS));
+    if (fn) {
+      TArrayIntMin parms = {nIds ? ids : nullptr, nIds, nIds};
+      ((tProcessEventVirt)vt[VT_PROCESS_EVENT / 8])(pri, fn, &parms);
+    }
+    void *fn2 = find(pri, *(uint64_t *)(g_base + RVA_FNAME_CLIENT_SET_ELITE_SHARE_PLAYERS));
+    if (fn2) {
+      struct {
+        FStringMin *data;
+        int32_t num, max;
+      } parms2 = {nShare ? share : nullptr, nShare, nShare};
+      ((tProcessEventVirt)vt[VT_PROCESS_EVENT / 8])(pri, fn2, &parms2);
+    }
+    Logf("eom boosters: PRI %p -- ClientSetActiveBoosterIDs %s (%d ids: %s), "
+         "ClientSetEliteSharePlayers %s (%d elite allies)",
+         pri, fn ? "sent" : "NOT FOUND", nIds, FieldValue(body, "booster_ids", v, sizeof(v)) ? v : "",
+         fn2 ? "sent" : "NOT FOUND", nShare);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("eom boosters: EXCEPTION 0x%08X sending the booster RPCs for PRI %p", GetExceptionCode(), pri);
+  }
+}
+
+// Hero ship lists (added 2026-11-24). mmogbrain sends, as
+// "id:p0,...,p12;id:...", hero_ship_xp_pools (a flown hero's ship XP: its 70%)
+// and hero_free_xp_pools (every earning hero's free XP: its 30% and the
+// FreeXPFleetBonus pools 10/11). The client's rewards screen reads a hero's
+// FREE list (GatherEomReward 0x340C40: a fleet ship whose id is a hero
+// loadout, 0x547970, is shown from m_freeXp, and that list's total + pools 10
+// and 11 go to the match's free XP), so all-zero lists showed the hero bonus
+// as nothing. See mmogbrain hero_ship_bonus.go.
+#define MAX_HERO_LISTS 16
+struct HeroPools {
+  int n;
+  int32_t id[MAX_HERO_LISTS];
+  int32_t pools[MAX_HERO_LISTS][REWARD_POOLS];
+};
+
+static void ParseHeroPools(const char *body, const char *key, HeroPools *out) {
+  static char v[4096];
+  out->n = 0;
+  if (!FieldValue(body, key, v, sizeof(v)) || !v[0])
+    return;
+  for (char *c = v; c && *c && out->n < MAX_HERO_LISTS;) {
+    char *next = strchr(c, ';');
+    if (next)
+      *next++ = 0;
+    char *colon = strchr(c, ':');
+    if (colon) {
+      int i = out->n;
+      out->id[i] = (int32_t)strtol(c, nullptr, 10);
+      memset(out->pools[i], 0, sizeof(out->pools[i]));
+      if (out->id[i] != 0 && ParseInts(colon + 1, out->pools[i], REWARD_POOLS) == REWARD_POOLS)
+        out->n++;
+    }
+    c = next;
+  }
+}
+
+static int32_t *HeroPoolsFor(HeroPools *h, int32_t id) {
+  for (int i = 0; i < h->n; ++i)
+    if (h->id[i] == id)
+      return h->pools[i];
+  return nullptr;
+}
+
 static void WriteEomRewards(uint8_t *pri, const char *body, const char *match) {
-  char v[512];
+  char v[1024];
   int32_t credits[REWARD_POOLS] = {}, xp[REWARD_POOLS] = {}, shipXp[REWARD_POOLS] = {};
   int32_t zero[REWARD_POOLS] = {}, unplayed[REWARD_POOLS] = {};
   int32_t fleet[MAX_FLEET_SHIPS] = {}, flown[MAX_FLEET_SHIPS] = {};
@@ -6007,7 +7358,19 @@ static void WriteEomRewards(uint8_t *pri, const char *body, const char *match) {
   bool haveUnplayed =
       ParseInts(FieldValue(body, "unplayed_ship_xp_pools", v, sizeof(v)), unplayed, REWARD_POOLS) == REWARD_POOLS;
   int nFleet = ParseInts(FieldValue(body, "fleet_ships", v, sizeof(v)), fleet, MAX_FLEET_SHIPS);
+  if (nFleet == MAX_FLEET_SHIPS && strchr(v, ',')) {
+    int listed = 1;
+    for (const char *c = v; *c; ++c)
+      listed += *c == ',';
+    if (listed > MAX_FLEET_SHIPS)
+      Logf("eom rewards: fleet of %d ships, only the first %d get an XP entry (MAX_FLEET_SHIPS); the client will "
+           "report ShipXpError for the rest", listed, MAX_FLEET_SHIPS);
+  }
   int nFlown = ParseInts(FieldValue(body, "flown_ships", v, sizeof(v)), flown, MAX_FLEET_SHIPS);
+  static HeroPools heroShip, heroFree;
+  ParseHeroPools(body, "hero_ship_xp_pools", &heroShip);
+  ParseHeroPools(body, "hero_free_xp_pools", &heroFree);
+  int heroShipWritten = 0, heroFreeWritten = 0;
 
   wchar_t wmatch[96];
   int ml = MultiByteToWideChar(CP_UTF8, 0, match, -1, wmatch, 96);
@@ -6049,8 +7412,21 @@ static void WriteEomRewards(uint8_t *pri, const char *body, const char *match) {
         bool wasFlown = false;
         for (int j = 0; j < nFlown; ++j)
           wasFlown |= flown[j] == fleet[i];
-        tarr(e + 0x08, wasFlown ? &shipArr : &unplayedArr); // m_shipXp
-        tarr(e + 0x18, &zeroArr);                        // m_freeXp
+        int32_t *hs = HeroPoolsFor(&heroShip, fleet[i]), *hf = HeroPoolsFor(&heroFree, fleet[i]);
+        TArrayIntMin heroShipArr = {hs, REWARD_POOLS, REWARD_POOLS};
+        TArrayIntMin heroFreeArr = {hf, REWARD_POOLS, REWARD_POOLS};
+        if (wasFlown && hs) {
+          tarr(e + 0x08, &heroShipArr); // m_shipXp: a flown hero's 70%
+          heroShipWritten++;
+        } else {
+          tarr(e + 0x08, wasFlown ? &shipArr : &unplayedArr); // m_shipXp
+        }
+        if (hf) {
+          tarr(e + 0x18, &heroFreeArr); // m_freeXp: a hero's free XP and fleet bonus
+          heroFreeWritten++;
+        } else {
+          tarr(e + 0x18, &zeroArr); // m_freeXp
+        }
       }
     }
     // The previous (empty) array is not freed: it has nothing to free.
@@ -6084,18 +7460,18 @@ static void WriteEomRewards(uint8_t *pri, const char *body, const char *match) {
   // end-of-match screen lost its Rewards tab (MVP/Stats/Scoreboard only,
   // operator 2026-09-30). A component replicates through its owner's actor
   // channel, so forcing the PRI covers m_matchXPInfo as well.
-  // dn_host_no_eom_push.txt / DN_HOST_NO_EOM_PUSH=1 turns the push off, to
-  // bisect it against the end-of-match screen without a rebuild.
   (void)xpmOut;
-  int pushed = SwitchOn("DN_HOST_NO_EOM_PUSH", "dn_host_no_eom_push.txt") ? 0 : PushActorNow(pri);
+  SendBoosterRPCs(pri, body);
+  int pushed = PushActorNow(pri);
   Logf("eom rewards: PRI %p written -- scoring pool credits %d xp %d, %d fleet ships "
-       "(%d flown, unplayed share %d), both finalized; PRI pushed %d (FlushNetDormancy + ForceNetUpdate)",
-       pri, credits[0], xp[0], nFleet, nFlown, haveUnplayed ? unplayed[0] : 0, pushed);
+       "(%d flown, unplayed share %d), hero lists ship %d/%d free %d/%d, both finalized; PRI pushed %d "
+       "(FlushNetDormancy + ForceNetUpdate)",
+       pri, credits[0], xp[0], nFleet, nFlown, haveUnplayed ? unplayed[0] : 0, heroShipWritten, heroShip.n,
+       heroFreeWritten, heroFree.n, pushed);
 }
 
 // ---------------------------------------------------------------------------
 // Teams, names and bot balance, from the game-mode timer
-// (on unless dn_host_no_team_sync.txt / DN_HOST_NO_TEAM_SYNC=1)
 //
 // Three gaps the host has because the original server build fed it match data:
 //
@@ -6139,8 +7515,13 @@ struct PlayerSeen {
   void *pc;
   bool named;
   int lastTeamFix;
+  int lastTeamCheck;  // pawn*100 + controller*10 + player state team of the last logged mismatch
+  int teamCheckLines; // "team check" lines logged for this controller (capped)
+  char fleet[33];   // the match fleet's id (/battle/player fleet=), "" = none
+  DWORD fleetSince; // GetTickCount() when it was learned
+  int fleetSends;   // ClientSetActiveFleetId sends so far
 };
-static PlayerSeen g_seen[64];
+static PlayerSeen g_seen[128];
 
 static PlayerSeen *SeenFor(void *pc) {
   PlayerSeen *freeSlot = nullptr;
@@ -6154,6 +7535,11 @@ static PlayerSeen *SeenFor(void *pc) {
     freeSlot->pc = pc;
     freeSlot->named = false;
     freeSlot->lastTeamFix = -1;
+    freeSlot->lastTeamCheck = -1;
+    freeSlot->teamCheckLines = 0;
+    freeSlot->fleet[0] = 0;
+    freeSlot->fleetSince = 0;
+    freeSlot->fleetSends = 0;
   }
   return freeSlot;
 }
@@ -6174,8 +7560,6 @@ static PlayerSeen *SeenFor(void *pc) {
 static int PropOffset(UObjectMin *obj, const char *name);
 static UObjectMin *FindPropObj(UObjectMin *obj, const char *name);
 static void SetCaptainDisplayInfo(uint8_t *pc, const char *body) {
-  if (SwitchOn("DN_HOST_NO_CAPTAIN", "dn_host_no_captain.txt")) // upstream d5b5cff switch
-    return;
   char v[512];
   const char *got = FieldValue(body, "captain", v, sizeof(v));
   if (!got || !v[0] || strlen(v) >= sizeof(v) - 1)
@@ -6195,18 +7579,211 @@ static void SetCaptainDisplayInfo(uint8_t *pc, const char *body) {
   Logf("captain: player state %p +0x%x = \"%s\"", pri, off, v);
 }
 
+// ---------------------------------------------------------------------------
+// The match fleet -> the client (ClientSetActiveFleetId), added 2026-11-11
+//
+// A client shows and spawns the ships of its ACTIVE fleet, and the original
+// battle server told it which fleet that is for the match:
+// AYPlayerControllerBase::OnFleetInitializationComplete (0x5BCDC0-0x5BCE4E,
+// authority only) sends the client RPC ClientSetActiveFleetId(FName) (sender
+// 0x5E5B40-0x5E5B7D: FindFunctionChecked(PC, FName global 0x3E102C0), then
+// ProcessEvent with the FName as the only parameter) with the active fleet of
+// the server's fleet manager. This host's fleet managers never initialise for
+// a remote player (no login), so the RPC was never sent and each client
+// fielded whatever fleet was selected in its hangar: a squad member without
+// the squad's fleet type played on another fleet, and a player who changed
+// fleet while queued picked ships of the wrong tiers (first seen 2026-11-11,
+// mmogbrain's 403 for the pick).
+//
+// mmogbrain names the fleet (/battle/player "fleet=": the FID the client was
+// sent for its fleet of the match's fleet type), and the mod sends the RPC.
+// The parameter is FName(<FID text>, FNAME_Add): the client keys its fleets
+// by exactly that (0x2A1D450).
+//
+// Sent three times (at join, +5 s, +20 s): the client's body (0x5B0200-
+// 0x5B0224) is a silent no-op while the controller has no fleet manager
+// (PC+0x958), and the client creates that in InitDataManager (0x5BA4D0-
+// 0x5BA5CE) only once its PlayerState has replicated -- a different actor
+// channel than the RPC's. The store itself (0x35AAD0) is a plain write, so a
+// repeat changes nothing.
+//
+// NOT verified live: that the ship selection follows the RPC (its readers
+// take the active fleet on demand through 0x345420, e.g. 0x4EB990, 0x41E2A0;
+// the selection widget itself is a Blueprint).
+#define RVA_FNAME_CLIENT_SET_ACTIVE_FLEET_ID 0x3E102C0
+static const DWORD kFleetSendAfterMs[] = {0, 5000, 20000};
+static const int kFleetSends = (int)(sizeof(kFleetSendAfterMs) / sizeof(kFleetSendAfterMs[0]));
+
+static void SendActiveFleet(uint8_t *pc, PlayerSeen *seen) {
+  if (!seen->fleet[0] || seen->fleetSends >= kFleetSends ||
+      GetTickCount() - seen->fleetSince < kFleetSendAfterMs[seen->fleetSends])
+    return;
+  int send = ++seen->fleetSends;
+  __try {
+    wchar_t text[33];
+    for (int i = 0; i < 33; ++i)
+      text[i] = (wchar_t)seen->fleet[i];
+    FNameMin id = {};
+    ((tFNameCtor)(g_base + RVA_FNAME_CTOR_WIDE))(&id, text, 1 /* FNAME_Add */);
+    uint64_t name = *(uint64_t *)(g_base + RVA_FNAME_CLIENT_SET_ACTIVE_FLEET_ID);
+    void *fn = name ? ((tFindFunctionChecked)(g_base + RVA_FIND_FUNCTION_CHECKED))(pc, name) : nullptr;
+    if (!fn) {
+      Logf("fleet: ClientSetActiveFleetId not found on controller %p; not sent", pc);
+      seen->fleetSends = kFleetSends;
+      return;
+    }
+    uint64_t parms = *(uint64_t *)&id; // the one parameter: FName fleetId
+    void **vt = *(void ***)pc;
+    ((tProcessEventVirt)vt[VT_PROCESS_EVENT / 8])(pc, fn, &parms);
+    Logf("fleet: ClientSetActiveFleetId(%s) sent to controller %p, send %d/%d",
+         seen->fleet, pc, send, kFleetSends);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("fleet: EXCEPTION sending ClientSetActiveFleetId to controller %p", pc);
+    seen->fleetSends = kFleetSends;
+  }
+}
+
+// The fleet= line of /battle/player: 32 hex characters, or nothing is sent.
+static void RememberMatchFleet(uint8_t *pc, PlayerSeen *seen, const char *pid, const char *body) {
+  char v[64];
+  if (!FieldValue(body, "fleet", v, sizeof(v)) || !v[0]) {
+    Logf("fleet: mmogbrain named no match fleet for controller %p (pid %s); "
+         "ClientSetActiveFleetId not sent", pc, pid);
+    return;
+  }
+  size_t n = strlen(v);
+  bool hex = n == 32;
+  for (size_t i = 0; hex && i < n; ++i)
+    hex = isxdigit((unsigned char)v[i]) != 0;
+  if (!hex) {
+    Logf("fleet: mmogbrain's fleet id \"%s\" for controller %p is not 32 hex characters; not sent", v, pc);
+    return;
+  }
+  memcpy(seen->fleet, v, 33);
+  seen->fleetSince = GetTickCount();
+  seen->fleetSends = 0;
+  Logf("fleet: controller %p (pid %s) fields fleet %s in this match", pc, pid, v);
+}
+
+// Player reputation (rank icons). AYPlayerReplicationInfo +0x938 is the
+// UYReputationManager (0x1405B5860 reads it: base int at +0x108, eight pool
+// ints through the TArray at +0x110/+0x118). +0x108 is m_initialReputation,
+// replicated with RepNotify (OnRep_Reputation). Every machine builds the
+// manager for every player in UYReputationManager's init (0x3FE2F0 ->
+// 0x4055B0): off a login-less host it takes the machine's OWN mmog reputation
+// (YA_PlayerGet "rep", mmog+0x3914), and a host that never writes the field
+// leaves it at the class default 0, which is not replicated. So on every client
+// every in-match rank came out as the viewer's own (verified in 32 uploaded
+// client logs: exactly one rank per log in the scoreboard-icon failures). The
+// rank lists read it through the client's ladder: the HUD teammate list
+// (0x4CAB20), the scoreboard (YUIScoreBoardData::Create 0x4DF810), the
+// end-of-match scoreboard and captain labels (0x44ABB0, 0x4DF480) and the
+// loadout tooltip (0x436390). mmogbrain sends rep= in /battle/player (the
+// player's reputation, never 0); this writes it. NOT verified live: that the
+// value replicates and the clients' OnRep keeps it (theory from the client's
+// own init code).
+#define OFF_PRI_REPUTATION_MANAGER 0x938
+#define OFF_REPMGR_INITIAL_REPUTATION 0x108
+static void SetPlayerReputation(uint8_t *pc, const char *pid, const char *body) {
+  char v[32];
+  if (!FieldValue(body, "rep", v, sizeof(v)) || !v[0])
+    return; // an older mmogbrain: leave the clients' own value alone
+  long rep = strtol(v, nullptr, 10);
+  if (rep < 1)
+    return;
+  __try {
+    uint8_t *pri = IsReadable(pc + OFF_PC_PLAYER_STATE, 8) ? *(uint8_t **)(pc + OFF_PC_PLAYER_STATE) : nullptr;
+    uint8_t *mgr = pri && IsReadable(pri + OFF_PRI_REPUTATION_MANAGER, 8)
+                       ? *(uint8_t **)(pri + OFF_PRI_REPUTATION_MANAGER) : nullptr;
+    if (!mgr || !IsReadable(mgr, OFF_REPMGR_INITIAL_REPUTATION + 4)) {
+      Logf("reputation: controller %p (pid %s) has no player state / reputation manager yet (%p / %p)",
+           pc, pid, pri, mgr);
+      return;
+    }
+    int before = *(int32_t *)(mgr + OFF_REPMGR_INITIAL_REPUTATION);
+    *(int32_t *)(mgr + OFF_REPMGR_INITIAL_REPUTATION) = (int32_t)rep;
+    Logf("reputation: controller %p (pid %s) player state %p manager %p +0x%x %d -> %ld",
+         pc, pid, pri, mgr, OFF_REPMGR_INITIAL_REPUTATION, before, rep);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("reputation: controller %p (pid %s) -- exception writing the reputation", pc, pid);
+  }
+}
+
+// Membership (2026-12-09). The host lets in anyone who connects, and a client
+// holding a stale YA_Connect joins whatever host now listens on that port: a
+// Legendary TDM squad member was sent to his finished match's port 7903, the
+// port went to a Veteran Turbo TDM formed 16 s later, and he played that one
+// (mmogbrain battle_member.go; the stale push itself is fixed there). So
+// /battle/player says member=0 for a player the server never put into this
+// match (match = this host's -MatchID), and the host closes that player's
+// connection: the client shows "host closed the connection" and goes back to
+// the hangar, as when a host shuts down. No member= line (an unknown match,
+// an older mmogbrain) or no answer at all lets the player in.
+//
+// UNetConnection::Close 0x1A57E30 (.pdata 0x1A57E30-0x1A57E60, cold chunk
+// 0x1A57E60-0x1A57F1F), found by its own log line "UNetConnection::Close: %s,
+// Channels: %i, Time: %s" that every host log carries; (this) only. It closes
+// the control channel, sets the connection's state to closed (+0x124 = 1) and
+// flushes; the net driver then logs the player out on its next tick. No vtable
+// holds it (vtslot.py), so it is called directly, as the engine does.
+//
+// Off-switch dn_host_no_member_kick.txt / DN_HOST_NO_MEMBER_KICK=1 (turning
+// players away is the riskiest kind of change): the verdict is then only logged.
+#define RVA_NETCONN_CLOSE 0x1A57E30
+typedef void(__fastcall *tNetConnClose)(void *conn);
+static bool TurnAwayNonMember(uint8_t *pc, const char *pid, const char *match, const char *body) {
+  char v[8];
+  if (!FieldValue(body, "member", v, sizeof(v)) || strcmp(v, "0") != 0)
+    return false;
+  static int s_on = -1;
+  if (s_on < 0)
+    s_on = SwitchOn("DN_HOST_NO_MEMBER_KICK", "dn_host_no_member_kick.txt") ? 0 : 1;
+  if (!s_on) {
+    Logf("membership: controller %p (pid %s) is not in match %s -- let in (dn_host_no_member_kick)", pc, pid,
+         match);
+    return false;
+  }
+  __try {
+    if (!IsReadable(pc, OFF_PC_NETCONNECTION + 8))
+      return false;
+    uint8_t *conn = *(uint8_t **)(pc + OFF_PC_NETCONNECTION);
+    if (!conn || !IsReadable(conn, 0x128))
+      return false;
+    Logf("membership: controller %p (pid %s) is not in match %s (a stale address) -- closing its connection %p",
+         pc, pid, match, conn);
+    ((tNetConnClose)(g_base + RVA_NETCONN_CLOSE))(conn);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("membership: EXCEPTION 0x%08X closing the connection of controller %p", GetExceptionCode(), pc);
+    return false;
+  }
+}
+
 static void NamePlayer(uint8_t *gm, uint8_t *pc, PlayerSeen *seen) {
   seen->named = true; // one attempt per player, logged either way
   static wchar_t name[64];
   name[0] = 0;
   const char *source = "mmogbrain";
-  char pid[80], path[160], body[1024], v[128];
+  char pid[80], path[288], body[1024], v[128], match[96];
+  match[0] = 0;
   if (PlayerPIDForController(pc, pid, sizeof(pid))) {
-    _snprintf_s(path, sizeof(path), _TRUNCATE, "/battle/player?pid=%s", pid);
+    // match= (the host's -MatchID) is for the fleet= line; without it
+    // mmogbrain takes the player's running match.
+    if (MatchIDFromCommandLine(match, sizeof(match)))
+      _snprintf_s(path, sizeof(path), _TRUNCATE, "/battle/player?pid=%s&match=%s", pid, match);
+    else
+      _snprintf_s(path, sizeof(path), _TRUNCATE, "/battle/player?pid=%s", pid);
     if (HttpGetLoopback(path, body, sizeof(body))) {
+      if (TurnAwayNonMember(pc, pid, match, body))
+        return;
       if (FieldValue(body, "name", v, sizeof(v)) && v[0])
         MultiByteToWideChar(CP_UTF8, 0, v, -1, name, 32);
       SetCaptainDisplayInfo(pc, body);
+      SetPlayerReputation(pc, pid, body);
+      RememberMatchFleet(pc, seen, pid, body);
+    } else {
+      Logf("fleet: no /battle/player answer for controller %p (pid %s, HTTP %d); "
+           "ClientSetActiveFleetId not sent", pc, pid, g_httpLastStatus);
     }
   }
   if (!name[0]) {
@@ -6502,10 +8079,282 @@ static void FixTeam(uint8_t *pc, uint8_t *pri, PlayerSeen *seen) {
   }
 }
 
+// Native team assignment at login (2026-11-18).
+//
+// The host's own game mode InitNewPlayer (0x373520, .pdata 0x373520-0x373573
+// plus its continuation; vtable slot 0x850 of every multiplayer game mode)
+// parses the join URL's options TEAM (ANSI "TEAM" at 0x2E87424), CLASS and
+// LOADOUT, then calls vtable +0x9C0 = SetTeamFromName
+// (0x381270, .pdata 0x381270-0x38152A, 698 bytes, no direct callers; same
+// slot in the TDM/TER/... vtables 0x2E95618, 0x2E99D88, 0x2E9B108, 0x2E9D2D0,
+// 0x2E9FBE8, 0x2EA06D8, 0x305C288; the vtable 0x2E987E0 overrides it with
+// 0x381530, which always picks team 1) as (gameMode, playerController,
+// FString *teamOption): rcx = game mode, rdx = controller, r8 = FString
+// {data, int num incl. terminator at +8}. It compares the string,
+// case-insensitively, with "TEAM1" / "TEAM2" / "TEAM3" and calls
+// AYPlayerController::SetTeam (0x5961F0: PC +0xC30, then the player state).
+// Our YA_Connect sends the bare number, the client formats it verbatim into
+// "TRAVEL <Connect>?TEAM=<Team>", and "2" is none of those strings, so the
+// game never assigned a team natively and every human sat on the controller
+// default (team 1) until FixTeam (above, 1 Hz) wrote the right one -- up to a
+// second after the login, long enough for a pawn to be possessed and the
+// client's Territory HUD to cache the wrong local team (+0x390 at SetYPawn).
+//
+// This gives the game the string it expects before any pawn exists. The
+// original is called with "TEAMn" for "1"/"2"/"3" and with the untouched
+// string for anything else; the client and mmogbrain are not touched, and
+// FixTeam stays as the backstop. Hooks the body (an ordinary method, not an
+// exec thunk), so no FFrame is involved.
+// NOT verified live: needs a real join (the headless smoke has no players).
+#define RVA_GM_SET_TEAM_FROM_NAME 0x381270
+typedef void(__fastcall *tSetTeamFromName)(void *gm, void *pc, FStringMin *name);
+static tSetTeamFromName g_origSetTeamFromName = nullptr;
+
+static void __fastcall HookSetTeamFromName(void *gm, void *pc, FStringMin *name) {
+  wchar_t buf[8] = {};
+  FStringMin alt = {};
+  FStringMin *use = name;
+  int want = 0;
+  char other[16] = {};
+  __try {
+    if (name && name->data && name->num >= 2 && IsReadable(name->data, sizeof(wchar_t) * (name->num < 16 ? name->num : 16))) {
+      if (name->num == 2 && name->data[1] == 0 && name->data[0] >= L'1' && name->data[0] <= L'3') {
+        want = name->data[0] - L'0';
+        buf[0] = L'T'; buf[1] = L'E'; buf[2] = L'A'; buf[3] = L'M';
+        buf[4] = (wchar_t)(L'0' + want);
+        alt.data = buf;
+        alt.num = alt.max = 6; // "TEAMn" + terminator
+        use = &alt;
+      } else {
+        // Not a bare number: the game's own compare decides. Keep a short
+        // printable copy for the log (a few lines at most, below).
+        int n = 0;
+        for (; n < 15 && n < name->num - 1; ++n)
+          other[n] = (name->data[n] >= 32 && name->data[n] < 127) ? (char)name->data[n] : '?';
+      }
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    use = name;
+    want = 0;
+  }
+  g_origSetTeamFromName(gm, pc, use);
+  __try {
+    uint8_t *c = (uint8_t *)pc;
+    uint8_t *pri = (c && IsReadable(c + OFF_PC_PLAYER_STATE, 8)) ? *(uint8_t **)(c + OFF_PC_PLAYER_STATE) : nullptr;
+    int pcTeam = (c && IsReadable(c + OFF_PC_TEAM, 1)) ? c[OFF_PC_TEAM] : -1;
+    int priTeam = pri && IsReadable(pri + OFF_PRI_TEAM, 1) ? pri[OFF_PRI_TEAM] : -1;
+    if (want) {
+      Logf("team option: controller %p joined with TEAM=%d -> \"TEAM%d\"; controller team now %d, player state %d",
+           pc, want, want, pcTeam, priTeam);
+    } else if (other[0]) {
+      static int s_otherLines = 0; // a client cannot flood the log through its URL
+      if (s_otherLines < 8) {
+        ++s_otherLines;
+        Logf("team option: controller %p joined with TEAM=%s -> passed through unchanged; controller team now %d, player state %d",
+             pc, other, pcTeam, priTeam);
+      }
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+
+// ?DNTeamSize=<n> from the host's command line (dn-dedicated adds it for a
+// team size set on mmogbrain's admin dashboard): each side is filled with
+// bots up to n, humans included. 0 = not set, keep the host's own size.
+static int HostTeamSizeOverride() {
+  static int s_size = -1;
+  if (s_size >= 0)
+    return s_size;
+  s_size = 0;
+  const wchar_t *cmd = GetCommandLineW();
+  const wchar_t *p = cmd ? wcsstr(cmd, L"DNTeamSize=") : nullptr;
+  if (p) {
+    int n = _wtoi(p + 11);
+    if (n >= 1 && n <= 60)
+      s_size = n;
+    Logf("team size: DNTeamSize=%d on the command line -> %d per side%s", n, s_size,
+         s_size ? "" : " (out of range 1..60, ignored)");
+  }
+  return s_size;
+}
+
+// ?DNTeamAI=<t1><t2> (2026-11-18): a custom room's "Fill With AI" per team,
+// passed by dn-dedicated ("10" = team 1 gets bots, team 2 none). A side whose
+// digit is 0 is kept at no bots by the balance below (with DNTeamSize, which
+// custom rooms always send). Absent or malformed: both sides get bots, as
+// before. Returns whether team (1 or 2) may have bots.
+static bool HostTeamAI(int team) {
+  static int s_ai[2] = {-1, -1};
+  if (s_ai[0] < 0) {
+    s_ai[0] = s_ai[1] = 1;
+    const wchar_t *cmd = GetCommandLineW();
+    const wchar_t *p = cmd ? wcsstr(cmd, L"DNTeamAI=") : nullptr;
+    if (p) {
+      wchar_t a = p[9], b = a ? p[10] : 0;
+      if ((a == L'0' || a == L'1') && (b == L'0' || b == L'1')) {
+        s_ai[0] = a == L'1';
+        s_ai[1] = b == L'1';
+        Logf("team ai: DNTeamAI on the command line -> team 1 bots %s, team 2 bots %s",
+             s_ai[0] ? "yes" : "no", s_ai[1] ? "yes" : "no");
+      } else {
+        Logf("team ai: DNTeamAI on the command line is not two 0/1 digits; ignored (bots on both sides)");
+      }
+    }
+  }
+  return team == 1 ? s_ai[0] != 0 : team == 2 ? s_ai[1] != 0 : true;
+}
+
+// Bot census (2026-11-07): how many bots each side CAN have and has. The
+// team fill (0x381FA0, verified in the exe) walks the mode's bot list
+// (gm+0x968, count gm+0x970, 0x38 bytes an entry, team byte at +8) and lets
+// each entry hold at most one bot (its slot gm+0x9A0[i], a weak pointer;
+// count gm+0x9A8), spawning it (0x3671C0) while the team's live count is
+// under the target (gm+0x980 / +0x984). So a side never has more bots than
+// its entries in the list, whatever DNTeamSize asks. Logged when the
+// numbers change, at most every 30 s.
+#define OFF_GM_NPC_LIST 0x968
+#define OFF_GM_NPC_SLOTS 0x9A0
+#define NPC_ENTRY_SIZE 0x38
+static void BotCensusTick(uint8_t *gm) {
+  static void *s_gm = nullptr;
+  static DWORD s_last = 0;
+  static int s_prev[6] = {-1, -1, -1, -1, -1, -1};
+  DWORD now = GetTickCount();
+  if (s_gm == gm && now - s_last < 30000)
+    return;
+  int count = *(int32_t *)(gm + OFF_GM_NPC_COUNT);
+  uint8_t *list = *(uint8_t **)(gm + OFF_GM_NPC_LIST);
+  uint8_t *slots = *(uint8_t **)(gm + OFF_GM_NPC_SLOTS);
+  int nSlots = *(int32_t *)(gm + OFF_GM_NPC_SLOTS + 8);
+  if (count <= 0 || count > 512 || !IsReadable(list, (size_t)count * NPC_ENTRY_SIZE))
+    return;
+  int entries[3] = {0, 0, 0}, alive[3] = {0, 0, 0};
+  for (int i = 0; i < count; ++i) {
+    int team = list[(size_t)i * NPC_ENTRY_SIZE + 8];
+    if (team != 1 && team != 2)
+      continue;
+    ++entries[team];
+    if (slots && i < nSlots && nSlots <= 512 && IsReadable(slots + (size_t)i * 8, 8) &&
+        ((tWeakGet)(g_base + RVA_WEAK_PTR_GET))(slots + (size_t)i * 8))
+      ++alive[team];
+  }
+  int cur[6] = {entries[1], entries[2], alive[1], alive[2], *(int32_t *)(gm + OFF_GM_AI_TARGET_T1),
+                *(int32_t *)(gm + OFF_GM_AI_TARGET_T1 + 4)};
+  if (s_gm == gm && memcmp(cur, s_prev, sizeof cur) == 0)
+    return;
+  s_gm = gm;
+  s_last = now;
+  memcpy(s_prev, cur, sizeof cur);
+  Logf("bot census: list T1 %d T2 %d entries; alive T1 %d T2 %d; targets T1 %d T2 %d; team size %d; "
+       "max spawns per class in a team %d",
+       cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], *(int32_t *)(gm + OFF_GM_TEAM_SIZE),
+       *(int32_t *)(gm + 0x988));
+}
+
+// Bot list extension for DNTeamSize (2026-11-07). A side can have at most as
+// many bots as it has entries in m_npcPlayers (see the census above): the
+// Highlands TDM list has 24 a side, so a team size of 40 stopped at 24 bots.
+// When the team size is larger, the list is extended once per game mode,
+// before the pre-match fill, with copies of that side's own entries
+// (FYTrainingMatchAI, 0x38 bytes, SDK: m_TMNpcName FName +0x00, m_team +0x08,
+// m_npcSpawnIDs TArray<FName> +0x10, m_aiFleetType +0x20, m_characterPreset
+// +0x28). The spawn-ID array is engine-owned memory, so each copy gets its
+// own (FMemory), the same way the engine copies the struct. The bot slots
+// (gm+0x9A0) need nothing: 0x3671C0 appends a slot for every entry past the
+// end of the slot array (verified in the exe). UNTESTED in a match: copies
+// share their originals' spawn points.
+#define OFF_GM_NPC_MAX 0x974
+#define OFF_GM_MAX_SPAWNS_PER_CLASS 0x988 // m_maxSpawnsPerClassInATeam (SDK)
+#define NPC_LIST_LIMIT 512
+#define NPC_FLEET_TYPES 8 // EYFleetType values seen as a byte; Recruit/Veteran/Legendary in use
+typedef void(__fastcall *tFMemFreeBots)(void *p);
+#define RVA_FMEMORY_FREE_BOTS 0xBFC9C0 // FMemory::Free, the same as RVA_FMEMORY_FREE
+static void ExtendBotList(uint8_t *gm, int size) {
+  static void *s_done = nullptr;
+  if (s_done == gm || size <= 0)
+    return;
+  s_done = gm;
+  int n = *(int32_t *)(gm + OFF_GM_NPC_COUNT);
+  uint8_t *list = *(uint8_t **)(gm + OFF_GM_NPC_LIST);
+  if (n <= 0 || n > NPC_LIST_LIMIT || !IsReadable(list, (size_t)n * NPC_ENTRY_SIZE))
+    return;
+  // Grouped by side AND fleet type (m_aiFleetType +0x20): the game keeps
+  // only the entries of the match's fleet type before it fills (a 40-a-side
+  // list of mixed copies came out at 13 a side, 2026-11-07 16:09), so each
+  // fleet type of each side gets `size` entries. Highlands TDM: 24 a side.
+  int per[3][NPC_FLEET_TYPES] = {};
+  for (int i = 0; i < n; ++i) {
+    uint8_t *e = list + (size_t)i * NPC_ENTRY_SIZE;
+    int team = e[8], fleet = e[0x20];
+    if ((team == 1 || team == 2) && fleet < NPC_FLEET_TYPES)
+      ++per[team][fleet];
+  }
+  int add[3][NPC_FLEET_TYPES] = {};
+  int extra = 0;
+  char groups[256];
+  int gl = 0;
+  groups[0] = 0;
+  for (int team = 1; team <= 2; ++team)
+    for (int f = 0; f < NPC_FLEET_TYPES; ++f) {
+      if (!per[team][f])
+        continue;
+      add[team][f] = size > per[team][f] ? size - per[team][f] : 0;
+      extra += add[team][f];
+      if (gl < (int)sizeof groups - 32)
+        gl += _snprintf_s(groups + gl, sizeof groups - gl, _TRUNCATE, " T%d/fleet %d: %d -> %d;", team, f, per[team][f],
+                          per[team][f] + add[team][f]);
+    }
+  if (!extra) {
+    Logf("bot list: every side and fleet type already has team size %d or more:%s", size, groups);
+    return;
+  }
+  if (n + extra > NPC_LIST_LIMIT) {
+    Logf("bot list: %d entries + %d would pass %d; not extended:%s", n, extra, NPC_LIST_LIMIT, groups);
+    return;
+  }
+  int total = n + extra;
+  uint8_t *nb = (uint8_t *)((tFMemoryMalloc)(g_base + RVA_FMEMORY_MALLOC))((size_t)total * NPC_ENTRY_SIZE, 0);
+  if (!nb) {
+    Logf("bot list: allocation of %d entries failed; not extended", total);
+    return;
+  }
+  memcpy(nb, list, (size_t)n * NPC_ENTRY_SIZE);
+  int k = n;
+  for (int team = 1; team <= 2; ++team)
+    for (int f = 0; f < NPC_FLEET_TYPES; ++f)
+      for (int j = 0, need = add[team][f]; need > 0; j = (j + 1) % n) {
+        uint8_t *src = list + (size_t)j * NPC_ENTRY_SIZE;
+        if (src[8] != team || src[0x20] != f)
+          continue;
+        uint8_t *dst = nb + (size_t)k * NPC_ENTRY_SIZE;
+        memcpy(dst, src, NPC_ENTRY_SIZE);
+        // m_npcSpawnIDs: its own buffer.
+        uint8_t *ids = *(uint8_t **)(src + 0x10);
+        int idn = *(int32_t *)(src + 0x18);
+        uint8_t *copy = nullptr;
+        if (ids && idn > 0 && idn < 1024 && IsReadable(ids, (size_t)idn * 8)) {
+          copy = (uint8_t *)((tFMemoryMalloc)(g_base + RVA_FMEMORY_MALLOC))((size_t)idn * 8, 0);
+          if (copy)
+            memcpy(copy, ids, (size_t)idn * 8);
+        }
+        *(uint8_t **)(dst + 0x10) = copy;
+        *(int32_t *)(dst + 0x18) = copy ? idn : 0;
+        *(int32_t *)(dst + 0x1C) = copy ? idn : 0;
+        ++k;
+        --need;
+      }
+  *(uint8_t **)(gm + OFF_GM_NPC_LIST) = nb;
+  *(int32_t *)(gm + OFF_GM_NPC_COUNT) = total;
+  *(int32_t *)(gm + OFF_GM_NPC_MAX) = total;
+  ((tFMemFreeBots)(g_base + RVA_FMEMORY_FREE_BOTS))(list);
+  Logf("bot list: extended for team size %d, %d -> %d entries (copies of the map's own):%s max spawns per class in a team %d",
+       size, n, total, groups, *(int32_t *)(gm + OFF_GM_MAX_SPAWNS_PER_CLASS));
+}
+
+static void PruneDeparted(uint8_t **arr, int count);
+
 // Runs once a second on the game thread (HookGameModeTimer).
 static void PlayersTick(uint8_t *gm) {
-  if (!g_teamSyncArmed)
-    return;
   __try {
     if (!IsReadable(gm + OFF_GM_GAMESTATE, 8))
       return;
@@ -6520,6 +8369,7 @@ static void PlayersTick(uint8_t *gm) {
     int count = *(int32_t *)(gs + OFF_GS_PLAYER_ARRAY + 8);
     if (count <= 0 || count > 256 || !IsReadable(arr, (size_t)count * 8))
       return;
+    PruneDeparted(arr, count);
     int humans = 0;
     int humansOnTeam[3] = {0, 0, 0};
     for (int i = 0; i < count; ++i) {
@@ -6549,6 +8399,25 @@ static void PlayersTick(uint8_t *gm) {
         FixTeam(pc, pri, seen);
       if (g_ffaGm == gm)
         FfaTick(pc, true);
+      // Diagnostic (2026-11-18, for the Conquest minimap friend/enemy report):
+      // a human's ship team (pawn +0x8C0, replicated; the client colours its
+      // minimap markers from it and caches the local team from it at
+      // SetYPawn) must equal the controller's (+0xC30) and the player
+      // state's (+0x940). One line per distinct combination, at most 8 per
+      // controller; a recovery re-arms it.
+      if (IsReadable(pc + OFF_CONTROLLER_PAWN, 8)) {
+        uint8_t *pawn = *(uint8_t **)(pc + OFF_CONTROLLER_PAWN);
+        if (pawn && IsReadable(pawn + OFF_SHIP_TEAM, 1) && IsReadable(pc + OFF_PC_TEAM, 1)) {
+          int st = pawn[OFF_SHIP_TEAM], pt = pc[OFF_PC_TEAM], rt = pri[OFF_PRI_TEAM];
+          if (st == pt && st == rt) {
+            seen->lastTeamCheck = -1;
+          } else if (seen->lastTeamCheck != st * 100 + pt * 10 + rt && seen->teamCheckLines < 8) {
+            seen->lastTeamCheck = st * 100 + pt * 10 + rt;
+            ++seen->teamCheckLines;
+            Logf("team check: %p ship team %d controller %d player state %d DIFFER", pc, st, pt, rt);
+          }
+        }
+      }
       int t = pri[OFF_PRI_TEAM];
       if (t == 1 || t == 2)
         ++humansOnTeam[t];
@@ -6557,29 +8426,63 @@ static void PlayersTick(uint8_t *gm) {
         if (SwitchOn("DN_HOST_CAPTAIN_PROBE", "dn_host_captain_probe.txt"))
           DescribeProps("captain probe:", (UObjectMin *)pri, "aptain");
       }
+      SendActiveFleet(pc, seen);
     }
 
     // Humans take bot slots on their own team, in any mode with bots
     // (m_enableSpawnAI set): proving ground (all humans on team 1) and PvP.
-    static int s_botBalance = -1;
-    if (s_botBalance < 0)
-      s_botBalance = SwitchOn("DN_HOST_NO_BOT_BALANCE", "dn_host_no_bot_balance.txt") ? 0 : 1;
-    if (s_botBalance && IsReadable(gm + OFF_GM_ENABLE_SPAWN_AI, 1) && gm[OFF_GM_ENABLE_SPAWN_AI]) {
+    //
+    // With ?DNTeamSize=<n> (a team size set on mmogbrain's admin dashboard,
+    // 2026-11-07) the host's own team size is replaced by it -- written to
+    // gm+0x97C, which 0x3678F0 copies into the bot targets at setup -- and
+    // BOTH sides are kept at n - humans every second, also a side with no
+    // humans, and also after a side's target fell to 0 (humans filled it),
+    // so bots come back when players leave. Without it, the host's size and
+    // the old rule (only sides with humans) stay as they were.
+    if (IsReadable(gm + OFF_GM_ENABLE_SPAWN_AI, 1) && gm[OFF_GM_ENABLE_SPAWN_AI]) {
+      int forced = HostTeamSizeOverride();
+      if (forced > 0 && *(int32_t *)(gm + OFF_GM_TEAM_SIZE) != forced) {
+        Logf("team size: host %d -> %d per side (DNTeamSize from mmogbrain)", *(int32_t *)(gm + OFF_GM_TEAM_SIZE), forced);
+        *(int32_t *)(gm + OFF_GM_TEAM_SIZE) = forced;
+      }
+      if (forced > 0) {
+        ExtendBotList(gm, forced);
+        // m_maxSpawnsPerClassInATeam (+0x988, SDK) is 2 in the TDM data; a
+        // designer cap on bots per ship class that would hold a big side far
+        // under its team size. Raised to the team size with DNTeamSize.
+        // GUESS: where the game reads it is not traced.
+        if (*(int32_t *)(gm + OFF_GM_MAX_SPAWNS_PER_CLASS) > 0 &&
+            *(int32_t *)(gm + OFF_GM_MAX_SPAWNS_PER_CLASS) < forced) {
+          Logf("team size: max spawns per class in a team %d -> %d (DNTeamSize)",
+               *(int32_t *)(gm + OFF_GM_MAX_SPAWNS_PER_CLASS), forced);
+          *(int32_t *)(gm + OFF_GM_MAX_SPAWNS_PER_CLASS) = forced;
+        }
+      }
+      BotCensusTick(gm);
       int size = *(int32_t *)(gm + OFF_GM_TEAM_SIZE);
+      static void *s_botsSetUp = nullptr; // the game mode whose bots 0x3678F0 has set up
       bool mine = g_extraBotsGm == gm, only = mine && g_extraOnly;
       for (int team = 1; team <= 2; ++team) {
         int target = *(int32_t *)(gm + OFF_GM_AI_TARGET_T1 + (team - 1) * 4); // +0x980, +0x984
+        if (target > 0)
+          s_botsSetUp = gm;
         int extra = mine ? g_extraBots[team] : 0;
         int want = only ? extra : std::max(0, size - humansOnTeam[team]) + extra;
         if (int ships = only ? 0 : CustomShips(gm)) { // "ships N": N in all, the bots split over the two sides
           int bots = std::max(0, ships - humansOnTeam[1] - humansOnTeam[2]);
           want = (team == 1 ? (bots + 1) / 2 : bots / 2) + extra;
         }
+        if (!only && !HostTeamAI(team)) // a custom room side without AI fill keeps only /spawn'd bots
+          want = extra;
         // target > 0: the bots have been set up (0x3678F0 ran); before that a
         // call would fill early. That was once wanted for only /spawn'd bots,
         // but an info added before the fill never gets a ship (see
-        // SpawnGameBot), so they wait for the fill too.
-        if (only ? target > 0 && target != want : size > 0 && target > 0 && (humansOnTeam[team] > 0 || extra > 0 || CustomShips(gm)) && target != want) {
+        // SpawnGameBot), so they wait for the fill too. With DNTeamSize a full
+        // side loses target > 0, so the set-up game mode is remembered instead.
+        bool adjust = only ? target > 0
+                           : forced > 0 ? s_botsSetUp == gm
+                                        : target > 0 && (humansOnTeam[team] > 0 || extra > 0 || CustomShips(gm));
+        if ((only || size > 0) && adjust && target != want) {
           ((tSetTeamSizeAI)(g_base + RVA_SET_TEAM_SIZE_AI))(gm, team, want);
           Logf("bot balance: %d human(s) on team %d, %d /spawn'd; team size %d -> team %d bots %d -> %d",
                humansOnTeam[team], team, extra, size, team, target, want);
@@ -6629,6 +8532,343 @@ static void ClassTimeTick(uint8_t *gm) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Fair-play checks: ship speed and damage counters (on; added 2026-11-05)
+//
+// Operator 2026-11-05, after a player was called a hacker: "add a speed check
+// ... and a damage received check, maybe the server has some damage counters
+// wrong". Nothing here acts on a player: it measures, logs, and reports the
+// figures with the match result (mmogbrain stores them per match).
+//
+// Speed. The host simulates every ship from its inputs (see "Player ship
+// physics"), so what it measures is what the match actually saw. Once a
+// second (HookGameModeTimer) every human's ship and every bot's ship (the
+// combat scene manager's NPC list, as NpcAiStartTick reads it) is sampled:
+// the distance its root component moved since the last sample over the time
+// between them. A single second faster than SPEED_JUMP_UPS is a JUMP (respawn,
+// the orbit teleport, a warp ability) and counted apart; otherwise the
+// sustained speed is the lowest of three consecutive samples, so one fast
+// second never counts. Ships have no top-speed field (UYVehicleMovementComp
+// moves them by forces: m_throttleForces / m_dragForces), so the bots flying
+// the same EYShipClass in the same match are reported beside the human for
+// scale. Scale, from the Conquest speed diagnostic (host logs 2026-10-29): AI
+// ships average 20-500 units/s over 30 s.
+//
+// What is FLAGGED, changed 2026-11-09. The first rules -- sustained above
+// 1.5 x the class's bots (20+ bot samples) or above 2000 units/s -- flagged
+// 267 of ~830 results in four days (32%): humans sustain up to 2999 units/s
+// in classes whose bots never pass 1410 (mobility abilities the bots do not
+// fly with; corvettes 2921 vs 1007), so neither rule separates anything.
+// Both figures are still reported; the flag is now the JUMP count: seconds
+// faster than SPEED_JUMP_UPS. A hacked ship moving faster than that moves
+// so every second, while the legitimate causes (respawn, orbit teleport,
+// warp) gave at most 69 in a match (the median match had 0). GUESS: the
+// SPEED_FLAG_JUMPS threshold; it is a measurement, not proof.
+//
+// Damage. Every hit goes through YPawn::TakeDamage (0x59BAF0, hooked for the
+// command ship gun log; float damage, FDamageEvent&, instigating controller,
+// causer -> damage dealt). Per human controller it sums what the player dealt
+// (instigator = the player's controller, victim not the player's own ship)
+// and what the player's ship received, the amount asked and the amount
+// dealt. At the match result these are set against the player state's own
+// counters, the ones that are reported: m_totalDamageDealtWithWeapons +0x908
+// + WithAbilities +0x90C, m_totalDamageReceived +0x910, m_rawDamageReceivedTotal
+// +0x918 (SDK dump DreadGame_Classes.h AYPlayerReplicationInfo). GUESS:
+// counters "disagree" outside 0.8-1.25x once either side passes 10000.
+//
+// First live match (2026-11-05 21:04-21:15, two players): dealt matched to
+// within 2 of ~490000 and ~375000 -- the reported damage is right. Received
+// did NOT match and is not meant to: m_totalDamageReceived was 0.76x and
+// 0.65x of the TakeDamage sum, m_rawDamageReceivedTotal 1.9x and 2.2x (more
+// than was even asked), so they count something else (THEORY: shield hits
+// are left out of m_totalDamageReceived; m_totalDamageReceivedOnShield +0x920
+// is logged to test it). Only dealt is flagged since; received is reported
+// for the record.
+#define SPEED_JUMP_UPS 3000.0f
+#define SPEED_FLAG_JUMPS 120 // seconds faster than SPEED_JUMP_UPS in one match
+#define CHECK_SLOTS 128
+#define CHECK_CLASSES 21 // EYShipClass 0..20
+
+struct SpeedClassStat {
+  int samples;     // valid (non-jump) one-second samples
+  float max1;      // fastest single second
+  float max3;      // fastest sustained (lowest of three in a row)
+};
+struct HumanCheck {
+  void *pc;
+  SpeedClassStat cls[CHECK_CLASSES];
+  int jumps;
+  float maxJump;   // largest one-second displacement counted as a jump
+  // damage, from TakeDamage
+  int hitsDealt, hitsTaken;
+  double dealt, dealtAsked, dealtToHumans;
+  double taken, takenAsked, takenNoInstigator;
+};
+static HumanCheck g_humanChecks[CHECK_SLOTS] = {};
+static SpeedClassStat g_botSpeed[CHECK_CLASSES] = {};
+static void *g_checksGM = nullptr;
+static SRWLOCK g_checksLock = SRWLOCK_INIT;
+
+static HumanCheck *HumanCheckFor(void *pc, bool create) {
+  HumanCheck *freeSlot = nullptr;
+  for (auto &h : g_humanChecks) {
+    if (h.pc == pc)
+      return &h;
+    if (!freeSlot && !h.pc)
+      freeSlot = &h;
+  }
+  if (create && freeSlot) {
+    *freeSlot = HumanCheck{};
+    freeSlot->pc = pc;
+    return freeSlot;
+  }
+  return nullptr;
+}
+
+static bool IsHumanController(void *ctrl) {
+  return ctrl && IsReadable((uint8_t *)ctrl + OFF_PC_NETCONNECTION, 8) &&
+         ClassChainContains((UObjectMin *)ctrl, "PlayerController") &&
+         *(void **)((uint8_t *)ctrl + OFF_PC_NETCONNECTION);
+}
+
+// From HookPawnTakeDamage, for every hit.
+static void DamageCheckHit(void *victimPawn, float asked, float dealt, void *instigator) {
+  if (!(asked >= 0 && asked < 1e7f) || !(dealt >= -1e7f && dealt < 1e7f))
+    return;
+  __try {
+    void *victimCtrl = IsReadable((uint8_t *)victimPawn + OFF_PAWN_CONTROLLER, 8)
+                           ? *(void **)((uint8_t *)victimPawn + OFF_PAWN_CONTROLLER) : nullptr;
+    bool victimHuman = IsHumanController(victimCtrl);
+    bool shooterHuman = instigator && instigator != victimCtrl && IsHumanController(instigator);
+    if (!victimHuman && !shooterHuman)
+      return;
+    AcquireSRWLockExclusive(&g_checksLock);
+    if (shooterHuman)
+      if (HumanCheck *h = HumanCheckFor(instigator, true)) {
+        h->hitsDealt++;
+        h->dealt += dealt;
+        h->dealtAsked += asked;
+        if (victimHuman)
+          h->dealtToHumans += dealt;
+      }
+    if (victimHuman)
+      if (HumanCheck *h = HumanCheckFor(victimCtrl, true)) {
+        h->hitsTaken++;
+        h->taken += dealt;
+        h->takenAsked += asked;
+        if (!instigator)
+          h->takenNoInstigator += dealt;
+      }
+    ReleaseSRWLockExclusive(&g_checksLock);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+
+// One ship's last samples, by pawn (a new ship starts a new chain).
+struct SpeedTrack {
+  void *pawn;
+  void *pc;          // the human's controller; nullptr for a bot
+  float pos[3];
+  DWORD at;
+  float prev[2];     // the two samples before this one (0 = none)
+  bool seen;
+};
+static SpeedTrack g_speedTracks[160] = {};
+
+static void AddSpeedSample(SpeedClassStat &s, float v, const float prev[2]) {
+  s.samples++;
+  if (v > s.max1)
+    s.max1 = v;
+  if (prev[0] > 0 && prev[1] > 0) {
+    float sustained = v < prev[0] ? v : prev[0];
+    if (prev[1] < sustained)
+      sustained = prev[1];
+    if (sustained > s.max3)
+      s.max3 = sustained;
+  }
+}
+
+static void SampleShip(void *pawn, void *pc, DWORD now) {
+  float pos[3];
+  if (!pawn || !ActorLocation(pawn, pos) || !IsReadable((uint8_t *)pawn + OFF_PAWN_SHIP_CLASS, 1))
+    return;
+  int cls = ((uint8_t *)pawn)[OFF_PAWN_SHIP_CLASS];
+  SpeedTrack *t = nullptr, *freeT = nullptr;
+  for (auto &x : g_speedTracks) {
+    if (x.pawn == pawn) { t = &x; break; }
+    if (!freeT && !x.pawn) freeT = &x;
+  }
+  if (!t) {
+    if (!freeT)
+      return;
+    t = freeT;
+    *t = SpeedTrack{};
+    t->pawn = pawn;
+    t->pc = pc;
+    memcpy(t->pos, pos, sizeof(pos));
+    t->at = now;
+    t->seen = true;
+    return;
+  }
+  t->seen = true;
+  DWORD dt = now - t->at;
+  float dx = pos[0] - t->pos[0], dy = pos[1] - t->pos[1], dz = pos[2] - t->pos[2];
+  float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+  memcpy(t->pos, pos, sizeof(pos));
+  t->at = now;
+  if (dt < 500 || dt > 2500 || cls <= 0 || cls >= CHECK_CLASSES) {
+    t->prev[0] = t->prev[1] = 0;
+    return;
+  }
+  float v = dist * 1000.0f / (float)dt;
+  if (!(v >= 0 && v < 1e7f))
+    return;
+  AcquireSRWLockExclusive(&g_checksLock);
+  if (v > SPEED_JUMP_UPS) {
+    if (pc)
+      if (HumanCheck *h = HumanCheckFor(pc, true)) {
+        h->jumps++;
+        if (dist > h->maxJump)
+          h->maxJump = dist;
+      }
+    t->prev[0] = t->prev[1] = 0;
+  } else {
+    if (pc) {
+      if (HumanCheck *h = HumanCheckFor(pc, true))
+        AddSpeedSample(h->cls[cls], v, t->prev);
+    } else {
+      AddSpeedSample(g_botSpeed[cls], v, t->prev);
+    }
+    t->prev[1] = t->prev[0];
+    t->prev[0] = v;
+  }
+  ReleaseSRWLockExclusive(&g_checksLock);
+}
+
+// Once a second, while the match runs.
+static void SpeedCheckTick(uint8_t *gm) {
+  __try {
+    if (!IsReadable(gm + OFF_GM_GAMESTATE, 8))
+      return;
+    uint8_t *gs = *(uint8_t **)(gm + OFF_GM_GAMESTATE);
+    if (!gs || !IsReadable(gs + OFF_GS_MATCH_RUNNING, 2) || !gs[OFF_GS_MATCH_RUNNING] || gs[OFF_GS_MATCH_OVER])
+      return;
+    if (g_checksGM != gm) { // a new match on this host: start the bots' yardstick afresh
+      g_checksGM = gm;
+      AcquireSRWLockExclusive(&g_checksLock);
+      memset(g_botSpeed, 0, sizeof(g_botSpeed));
+      ReleaseSRWLockExclusive(&g_checksLock);
+      memset(g_speedTracks, 0, sizeof(g_speedTracks));
+      Logf("fair play: speed check running for game mode %p -- every human's and bot's ship sampled once a "
+           "second; damage counted through YPawn::TakeDamage%s",
+           gm, g_origPawnTakeDamage ? "" : " (NOT hooked: damage check off)");
+    }
+    DWORD now = GetTickCount();
+    for (auto &x : g_speedTracks)
+      x.seen = false;
+    if (IsReadable(gs + OFF_GS_PLAYER_ARRAY, 16)) {
+      uint8_t **arr = *(uint8_t ***)(gs + OFF_GS_PLAYER_ARRAY);
+      int count = *(int32_t *)(gs + OFF_GS_PLAYER_ARRAY + 8);
+      if (count > 0 && count <= 256 && IsReadable(arr, (size_t)count * 8))
+        for (int i = 0; i < count; ++i) {
+          uint8_t *pri = arr[i];
+          if (!IsReadable(pri, OFF_ACTOR_OWNER + 8))
+            continue;
+          uint8_t *pc = *(uint8_t **)(pri + OFF_ACTOR_OWNER);
+          if (!IsHumanController(pc) || !IsReadable(pc + OFF_CONTROLLER_PAWN, 8))
+            continue;
+          SampleShip(*(void **)(pc + OFF_CONTROLLER_PAWN), pc, now);
+        }
+    }
+    uint8_t *sm = (uint8_t *)((tGetSceneManager)(g_base + RVA_COMBAT_SCENE_MANAGER))();
+    if (sm && IsReadable(sm + OFF_SCENE_NPCS, 16)) {
+      uint8_t *data = *(uint8_t **)(sm + OFF_SCENE_NPCS);
+      int n = *(int32_t *)(sm + OFF_SCENE_NPCS_COUNT);
+      if (data && n > 0 && n <= 4096 && IsReadable(data, (size_t)n * NPC_SPAWN_SIZE))
+        for (int i = 0; i < n; ++i) {
+          void *pawn = ((tWeakGet)(g_base + RVA_WEAK_PTR_GET))(data + (size_t)i * NPC_SPAWN_SIZE + OFF_SCENE_NPC_PAWN);
+          if (pawn && !IsHumanShip((uint8_t *)pawn))
+            SampleShip(pawn, nullptr, now);
+        }
+    }
+    for (auto &x : g_speedTracks)
+      if (x.pawn && !x.seen)
+        x = SpeedTrack{}; // destroyed, or no longer flown
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("fair play: EXCEPTION 0x%08X in the speed tick", GetExceptionCode());
+  }
+}
+
+// At the player's match result: logs the checks, appends them to the result
+// path, and clears the player's slot. pri is the player's state (the PRI's
+// own counters are what the match result reports).
+static void TakeFairPlayChecks(const char *pid, uint8_t *pc, uint8_t *pri, char *path, size_t pathLen) {
+  HumanCheck h{};
+  SpeedClassStat bots[CHECK_CLASSES];
+  AcquireSRWLockExclusive(&g_checksLock);
+  if (HumanCheck *p = HumanCheckFor(pc, false)) {
+    h = *p;
+    *p = HumanCheck{};
+  }
+  memcpy(bots, g_botSpeed, sizeof(bots));
+  ReleaseSRWLockExclusive(&g_checksLock);
+
+  float priDealt = 0, priTaken = 0, priRawTaken = 0, priShieldTaken = 0;
+  __try {
+    priDealt = *(float *)(pri + OFF_PRI_DAMAGE_WEAPONS) + *(float *)(pri + OFF_PRI_DAMAGE_ABILITIES);
+    priTaken = *(float *)(pri + OFF_PRI_DAMAGE_RECEIVED);
+    priRawTaken = *(float *)(pri + OFF_PRI_RAW_DAMAGE_RECEIVED);
+    priShieldTaken = *(float *)(pri + OFF_PRI_SHIELD_DAMAGE_RECEIVED);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+  if (!(priDealt >= 0 && priDealt < 1e9f)) priDealt = 0;
+  if (!(priTaken >= 0 && priTaken < 1e9f)) priTaken = 0;
+  if (!(priRawTaken >= 0 && priRawTaken < 1e9f)) priRawTaken = 0;
+  if (!(priShieldTaken >= 0 && priShieldTaken < 1e9f)) priShieldTaken = 0;
+
+  // Speed, per class flown: "class.sustained.fastest.bot_sustained.bot_samples"
+  // (reported for the record; see the note above on why it is not flagged).
+  char spd[CHECK_CLASSES * 40 + 8];
+  size_t o = 0;
+  spd[0] = 0;
+  for (int c = 1; c < CHECK_CLASSES; ++c) {
+    const SpeedClassStat &s = h.cls[c];
+    if (!s.samples)
+      continue;
+    const SpeedClassStat &b = bots[c];
+    o += _snprintf_s(spd + o, sizeof(spd) - o, _TRUNCATE, "%s%d.%d.%d.%d.%d", o ? "," : "", c, (int)s.max3,
+                     (int)s.max1, (int)b.max3, b.samples);
+  }
+  bool speedFlag = h.jumps > SPEED_FLAG_JUMPS;
+  char speedWhy[160] = "";
+  if (speedFlag)
+    _snprintf_s(speedWhy, sizeof(speedWhy), _TRUNCATE, "%d seconds faster than %.0f u/s (largest %.0f units)",
+                h.jumps, (double)SPEED_JUMP_UPS, h.maxJump);
+  // Damage: the player state's counters against what TakeDamage measured.
+  auto disagree = [](double a, double b) {
+    if (a < 10000 && b < 10000)
+      return false;
+    if (a <= 0 || b <= 0)
+      return true;
+    double r = a / b;
+    return r < 0.8 || r > 1.25;
+  };
+  bool dealtFlag = disagree(priDealt, h.dealt); // received is not comparable (see above)
+  Logf("fair play: %s speed [%s] jumps %d (largest %.0f units in a second)%s%s; damage dealt: reported %.0f, "
+       "measured %.0f (asked %.0f, %d hits, %.0f to humans)%s; received (not flagged): reported %.0f (raw %.0f, "
+       "on shield %.0f), measured %.0f (asked %.0f, %d hits, %.0f without instigator)",
+       pid, spd, h.jumps, h.maxJump, speedFlag ? " -- FLAG speed: " : "", speedFlag ? speedWhy : "", priDealt,
+       h.dealt, h.dealtAsked, h.hitsDealt, h.dealtToHumans, dealtFlag ? " -- FLAG dealt counters disagree" : "",
+       priTaken, priRawTaken, priShieldTaken, h.taken, h.takenAsked, h.hitsTaken, h.takenNoInstigator);
+  size_t pl = strlen(path);
+  _snprintf_s(path + pl, pathLen - pl, _TRUNCATE,
+              "&chk_spd=%s&chk_jumps=%d&chk_dmg_measured=%lld&chk_dmg_hits=%d&chk_recv=%lld&chk_recv_raw=%lld"
+              "&chk_recv_shield=%lld&chk_recv_measured=%lld&chk_recv_hits=%d&chk_flags=%s%s",
+              spd, h.jumps, (long long)h.dealt, h.hitsDealt, (long long)priTaken, (long long)priRawTaken,
+              (long long)priShieldTaken, (long long)h.taken, h.hitsTaken, speedFlag ? "speed." : "",
+              dealtFlag ? "dealt." : "");
+}
+
 static bool SwitchOn(const char *envName, const char *markerFile);
 
 // The end-of-match TRANSITION itself is deferred, and the rewards go first.
@@ -6652,8 +8892,6 @@ static bool SwitchOn(const char *envName, const char *markerFile);
 // transition, and the stats RPC right after it (the order that fixed the
 // black screen). Sent from the game mode's once-a-second timer, which keeps
 // running after the match (verified 2026-09-29: "sent ... (deferred)" lines).
-// dn_host_eom_no_defer.txt / DN_HOST_EOM_NO_DEFER=1 restores the old flow
-// (transition, stats, then rewards).
 #define EOM_TRANSITION_DELAY_MS 3000
 struct PendingEomTransition {
   void *orbitComp;
@@ -6661,7 +8899,7 @@ struct PendingEomTransition {
   uint8_t *pri;
   DWORD due;
 };
-static PendingEomTransition g_pendingEom[32];
+static PendingEomTransition g_pendingEom[128];
 
 // Personal stats page (the end-of-match "Player Stats" rows).
 //
@@ -6800,8 +9038,7 @@ static void SendTopPlayerMatchStats(uint8_t *pc, uint8_t *pri, const char *how) 
     }
     int rows = 0;
     TArrayIntMin parms = {nullptr, 0, 0}; // TArray<FYPlayerMatchStat>
-    if (!SwitchOn("DN_HOST_EMPTY_EOM_STATS", "dn_host_empty_eom_stats.txt"))
-      rows = BuildPlayerMatchStats(pri, &parms);
+    rows = BuildPlayerMatchStats(pri, &parms);
     void **vt = *(void ***)pri;
     ((tProcessEventVirt)vt[VT_PROCESS_EVENT / 8])(pri, fn, &parms);
     Logf("eom stats: sent ClientSetTopPlayerMatchStats (%d personal stat rows, %s) to "
@@ -6811,6 +9048,59 @@ static void SendTopPlayerMatchStats(uint8_t *pc, uint8_t *pri, const char *how) 
     Logf("eom stats: EXCEPTION sending ClientSetTopPlayerMatchStats for %p", pc);
   }
 }
+
+// Scoreboard census (read-only, logged once per GameState at the first end-of-match
+// transition). The client's YUIScoreboardData::Create (0x4DEC80, log site in its
+// cold chunk 0x4DED17) warns "Number of players outside of expected range: N"
+// when N, the entries in GameState PlayerArray (+0x470) plus the array at
+// +0x508, is more than GameState +0x4F8 + +0x4FC (the players on team 1 and
+// team 2, counted by 0x384F80 from each PlayerState's team byte) or below 1. It
+// only logs: every entry is still added to the scoreboard data before the check.
+// 14+ uploaded client logs show N one above the team sizes, with the host's own
+// local player "256" at index 0. THEORY: that player state has team 0 (the
+// listen host's local player is on no team), so the host's two counters do not
+// include it. This line records the evidence on the host (team byte of every
+// entry by kind, and the counters) so the next client warning can be checked
+// against it. No behaviour is changed.
+static void ScoreboardCensus(uint8_t *pri) {
+  static void *s_lastGs = nullptr;
+  __try {
+    uint8_t *gs = GameStateForPRI(pri);
+    if (!gs || gs == s_lastGs || !IsReadable(gs + OFF_GS_PLAYER_ARRAY, 16) || !IsReadable(gs + 0x4F8, 8))
+      return;
+    uint8_t **arr = *(uint8_t ***)(gs + OFF_GS_PLAYER_ARRAY);
+    int count = *(int32_t *)(gs + OFF_GS_PLAYER_ARRAY + 8);
+    if (count <= 0 || count > 256 || !IsReadable(arr, (size_t)count * 8))
+      return;
+    s_lastGs = gs;
+    // by kind: human (controller with a connection), local (a player controller
+    // with none: the host's own), bot (anything else); team bytes 0/1/2/other.
+    int kind[3][4] = {};
+    int unreadable = 0;
+    for (int i = 0; i < count; ++i) {
+      uint8_t *p = arr[i];
+      if (!IsReadable(p, OFF_PRI_TEAM + 1) || !IsReadable(p + OFF_ACTOR_OWNER, 8)) {
+        ++unreadable;
+        continue;
+      }
+      uint8_t *c = *(uint8_t **)(p + OFF_ACTOR_OWNER);
+      int k = 2;
+      if (IsReadable(c, OFF_PC_NETCONNECTION + 8) && ClassChainContains((UObjectMin *)c, "PlayerController"))
+        k = *(void **)(c + OFF_PC_NETCONNECTION) ? 0 : 1;
+      int t = p[OFF_PRI_TEAM];
+      ++kind[k][t > 2 ? 3 : t];
+    }
+    int t1 = *(int32_t *)(gs + 0x4F8), t2 = *(int32_t *)(gs + 0x4FC);
+    Logf("scoreboard census: PlayerArray %d entries (%d unreadable); GameState team counters %d + %d = %d; "
+         "by team byte [none/1/2/other]: humans %d/%d/%d/%d, local players %d/%d/%d/%d, bots/other %d/%d/%d/%d; "
+         "the client warns 'outside of expected range' when entries > counters",
+         count, unreadable, t1, t2, t1 + t2, kind[0][0], kind[0][1], kind[0][2], kind[0][3], kind[1][0],
+         kind[1][1], kind[1][2], kind[1][3], kind[2][0], kind[2][1], kind[2][2], kind[2][3]);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("scoreboard census: EXCEPTION");
+  }
+}
+
 
 // PvE end-of-match host crash (escort1, pveend3, escort3, escort4 2026-10-17):
 // ~0.5 s after ClientStartEndOfMatchTransition the ?listen host builds its own
@@ -6848,6 +9138,7 @@ static void SendEomTransition(void *orbitComp, uint8_t *pc, uint8_t *pri, const 
   }
   g_origClientStartEomTransition(orbitComp);
   Logf("eom transition: ClientStartEndOfMatchTransition sent to controller %p (%s)", pc, how);
+  ScoreboardCensus(pri);
   SendTopPlayerMatchStats(pc, pri, how);
 }
 
@@ -6885,19 +9176,13 @@ static void __fastcall HookClientStartEomTransition(void *orbitComp) {
     Logf("eom stats: EXCEPTION reading the controller of %p", orbitComp);
     pc = nullptr;
   }
-  bool noDefer = SwitchOn("DN_HOST_EOM_NO_DEFER", "dn_host_eom_no_defer.txt");
-  if (!pc || noDefer) {
-    // Local player, unknown controller, or the old flow: transition now.
+  if (!pc) {
+    // Local player or unknown controller: transition now.
     g_origClientStartEomTransition(orbitComp);
-    if (pc)
-      SendTopPlayerMatchStats(pc, pri, "immediate");
   }
   // Rewards (ReportMatchResult writes them) -- before the deferred transition.
-  if (!SwitchOn("DN_HOST_NO_MATCH_RESULT", "dn_host_no_match_result.txt"))
-    ReportMatchResult(orbitComp);
-  else
-    Logf("match result: OFF (dn_host_no_match_result.txt / DN_HOST_NO_MATCH_RESULT=1)");
-  if (!pc || noDefer)
+  ReportMatchResult(orbitComp);
+  if (!pc)
     return;
   for (auto &p : g_pendingEom) {
     if (!p.pc) {
@@ -6911,8 +9196,6 @@ static void __fastcall HookClientStartEomTransition(void *orbitComp) {
   SendEomTransition(orbitComp, pc, pri, "queue full, immediate");
 }
 
-// Both of the switches below are opt-in separately from the loadout fix,
-// because both change what players see.
 // ---------------------------------------------------------------------------
 // Scoring table (issue #67): every score was 0.
 //
@@ -7195,14 +9478,29 @@ static void __fastcall HookScoringCopy(void *table, void *modeName) {
   // event the table leaves out on purpose (Winner/MatchEnd, excluded because
   // they overflowed the host at EndMatch) and reads through the missing row.
   // Until the crash handler below names the function, TE gets no table.
+  //
+  // RE-ENABLED 2026-10-26. TE was the only mode with no scoring at all (4 results,
+  // 0 events, against 108 of 111 in TDM). The likeliest cause of those crashes
+  // is the ClientAddAchievement loop (the re-entrancy guard on 0x5E50C0
+  // below, wrongly first named ClientApplyRespawnFilter): every ribbon for the
+  // host's own local player called the RPC stub again, forever. TDM met it at
+  // EndMatch, where its ribbons go; TE with a table awarded ribbons mid-match,
+  // "3-5 min in" -- there were no TE rounds then for a round end to explain it
+  // (the game mode is stripped, see "Team Elimination rounds"). The guard is
+  // installed on every host now and fires (45 times in one host log); it was
+  // written the day after the TE skip (2026-09-29), so every TE match since has
+  // run without the table and the guard was never tested against TE. NOT
+  // verified in a TE match.
+  //
+  // WRONG (2026-10-26): with the table back, both TE matches crashed the same
+  // way at the player's first capital-ship kill (CaptainKill_SameTier and
+  // FinalBlow scored, the fault within 1 ms). The cause is the TE-only
+  // Predator row: its scorer 0x3EFF60 reads the last m_rounds entry with no
+  // empty check (see TeAppendRound). The TE section now keeps that entry open.
   bool isTE = mode[0] == L'T' && mode[1] == L'E' && mode[2] == 0;
-  // dn_host_te_scoring.txt / DN_HOST_TE_SCORING=1: build it for TE anyway, to
-  // catch the crash with the crash handler (dn_host_stack_probe.txt) on.
-  if (isTE && SwitchOn("DN_HOST_TE_SCORING", "dn_host_te_scoring.txt")) {
-    Logf("scoring: mode \"TE\" -- table built on request (dn_host_te_scoring); this crashed every TE host before");
-  } else if (!mode[0] || isTE) {
-    Logf("scoring: mode \"%ls\" is Team Elimination -- table not built, scores stay 0 "
-         "in this mode (every TE match crashed the host with the table)", mode);
+  (void)isTE;
+  if (!mode[0]) {
+    Logf("scoring: mode \"%ls\" -- table not built, scores stay 0 in this mode (no mode name)", mode);
     return;
   }
   Logf("scoring: building the match table for mode \"%ls\"", mode);
@@ -7210,11 +9508,15 @@ static void __fastcall HookScoringCopy(void *table, void *modeName) {
   LoadRibbonRules(mode);
 }
 
-static DWORD WINAPI PostLoginInstallThread(LPVOID);
 
 // SwitchOn reports whether an env var is "1" or a marker file sits beside the
 // executable. Two ways because the spawner inherits its environment but a file
 // survives however the operator starts the service.
+//
+// Kept only for smoke tests and for features not yet verified live (2026-11-01:
+// 38 switches for features verified live were removed, and those features are
+// simply always on). A new feature gets no switch unless it is genuinely risky;
+// remove its switch once a live match has confirmed it.
 static bool SwitchOn(const char *envName, const char *markerFile) {
   char buf[8];
   DWORD n = GetEnvironmentVariableA(envName, buf, sizeof(buf));
@@ -7243,28 +9545,6 @@ static bool FleetTierEnabled() {
   return SwitchOn("DN_HOST_FLEET_TIER", "dn_host_fleet_tier.txt");
 }
 
-// Dedicated net mode (HookGetNetMode). Opt-in like every host mod, so a match
-// can still be diagnosed with it off.
-static bool DedicatedNetModeEnabled() {
-  return SwitchOn("DN_HOST_DEDICATED", "dn_host_dedicated.txt");
-}
-
-// The player's own fit via mmogbrain (RegisterPlayerLoadout).
-static bool PlayerLoadoutsEnabled() {
-  return SwitchOn("DN_HOST_PLAYER_LOADOUTS", "dn_host_player_loadouts.txt");
-}
-
-// AI in the proving ground (HookGameModeTimer).
-static bool BootcampAIEnabled() {
-  return SwitchOn("DN_HOST_BC_AI", "dn_host_bc_ai.txt");
-}
-
-// Player ship physics without the local-camera cull (HookVehicleViewCull).
-static bool ShipPhysicsEnabled() {
-  return SwitchOn("DN_HOST_SHIP_PHYSICS", "dn_host_ship_physics.txt");
-}
-
-// Installs one single-argument hook and reports it either way.
 // ---------------------------------------------------------------------------
 // Havoc respawn ship (UYLoadoutManager::ActivateLoadout, 0x336C90)
 //
@@ -7543,7 +9823,6 @@ static void __fastcall HookTeleportThunk(void *ctx, uint8_t *stack, void *result
 
 typedef void *(__fastcall *tChoosePlayerStart)(void *gm, void *ctrl);
 static void *__fastcall HookChoosePlayerStart(void *gm, void *ctrl); // after FindPlayerStarts
-extern tChoosePlayerStart g_origChoosePlayerStart;
 // Search manager null guard. 0x28CD20 (12 callers; nearest valid point of the
 // AI search grid: rcx = YDNSearchManager, rdx = out, r8 = in, r9d flag) reads
 // [rcx+0x474] first. Its callers take the singleton from 0x3E04CB0, re-found by
@@ -7768,6 +10047,447 @@ static void *WaitForUObjectByName(const char *want, const char **outerOut,
     *waitedMsOut = waited;
   return nullptr;
 }
+
+// ---------------------------------------------------------------------------
+// Balancing on the battle server (2026-11-07, issue #16 step 2; mmogbrain
+// battle_tune.go).
+//
+// The host never logs in, so it never gets the tune reply. Its tune data comes
+// from YTuneManager::LoadBackupDataTablesFromAssets (0x3C83D0): at map load it
+// turns each cooked table into JSON text with UDataTable::GetTableAsJSON
+// (0x18F69C0, FString *(UDataTable *, FString *out, uint8 flags), returns out),
+// parses that and keeps it as the tune slots the client's reply fills
+// (weapons +0xD0, ...; verified in the decompile). This hook asks mmogbrain
+// (GET /battle/tune) once for the live balancing version and writes its values
+// into the weapons, projectile and officer tables' JSON before the game parses
+// it -- rows by their "Name", fields by key -- so this host runs the same
+// version as a client that got it. "version none": the game's own values.
+#define RVA_GET_TABLE_AS_JSON 0x18F69C0
+typedef void *(__fastcall *tGetTableAsJSON)(void *table, void *out, uint8_t flags);
+static tGetTableAsJSON g_origGetTableAsJSON = nullptr;
+
+struct TuneChange {
+  char table[40], row[96], field[64], value[72];
+  char kind; // n, b, s
+  bool applied;
+};
+#define TUNE_MAX_CHANGES 2048
+static TuneChange g_tune[TUNE_MAX_CHANGES];
+static int g_tuneCount = -1; // -1: not fetched yet
+static char g_tuneVersion[32];
+
+static void TuneFetchOnce() {
+  if (g_tuneCount >= 0)
+    return;
+  g_tuneCount = 0;
+  strcpy_s(g_tuneVersion, sizeof g_tuneVersion, "none");
+  static char buf[512 * 1024];
+  const char *body = nullptr;
+  int n = 0;
+  if (!HttpGetLoopbackRaw("/battle/tune", buf, (int)sizeof buf, &body, &n) || n <= 0) {
+    Logf("tune: GET /battle/tune failed; the game's own balancing values stay");
+    return;
+  }
+  // Lines: "version\t<v>" then "table\trow\tfield\tkind\tvalue".
+  const char *p = body, *end = body + n;
+  while (p < end) {
+    const char *eol = (const char *)memchr(p, '\n', (size_t)(end - p));
+    if (!eol)
+      eol = end;
+    char line[512];
+    size_t ll = (size_t)(eol - p) < sizeof line - 1 ? (size_t)(eol - p) : sizeof line - 1;
+    memcpy(line, p, ll);
+    line[ll] = 0;
+    p = eol + 1;
+    char *f[5] = {};
+    int nf = 0;
+    for (char *c = line; nf < 5;) {
+      f[nf++] = c;
+      char *t = strchr(c, '\t');
+      if (!t)
+        break;
+      *t = 0;
+      c = t + 1;
+    }
+    if (nf == 2 && strcmp(f[0], "version") == 0) {
+      strncpy_s(g_tuneVersion, sizeof g_tuneVersion, f[1], _TRUNCATE);
+      continue;
+    }
+    if (nf != 5 || g_tuneCount >= TUNE_MAX_CHANGES || strlen(f[0]) >= 40 || strlen(f[1]) >= 96 ||
+        strlen(f[2]) >= 64 || strlen(f[4]) >= 72 || (f[3][0] != 'n' && f[3][0] != 'b' && f[3][0] != 's'))
+      continue;
+    TuneChange &c = g_tune[g_tuneCount++];
+    strcpy_s(c.table, sizeof c.table, f[0]);
+    strcpy_s(c.row, sizeof c.row, f[1]);
+    strcpy_s(c.field, sizeof c.field, f[2]);
+    strcpy_s(c.value, sizeof c.value, f[4]);
+    c.kind = f[3][0];
+    c.applied = false;
+  }
+  Logf("tune: balancing version %s from mmogbrain, %d change(s)", g_tuneVersion, g_tuneCount);
+}
+
+static bool JsonWs(wchar_t c) { return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n'; }
+
+// Equal to the ASCII text a?
+static bool WideIs(const wchar_t *w, const char *a) {
+  for (; *a; ++a, ++w)
+    if (*w != (wchar_t)(unsigned char)*a)
+      return false;
+  return true;
+}
+
+// The JSON row object whose "Name" is row: [*start, *end] (braces included).
+static bool TuneFindRow(const wchar_t *s, int len, const char *row, int *start, int *end) {
+  size_t rl = strlen(row);
+  for (const wchar_t *k = wcsstr(s, L"\"Name\""); k; k = wcsstr(k + 6, L"\"Name\"")) {
+    const wchar_t *q = k + 6;
+    while (q < s + len && JsonWs(*q))
+      ++q;
+    if (q >= s + len || *q != L':')
+      continue;
+    ++q;
+    while (q < s + len && JsonWs(*q))
+      ++q;
+    if (q >= s + len || *q != L'"' || q + 1 + rl >= s + len || !WideIs(q + 1, row) || q[1 + rl] != L'"')
+      continue;
+    const wchar_t *b = k;
+    while (b > s && *b != L'{')
+      --b;
+    if (*b != L'{')
+      return false;
+    int depth = 0;
+    bool str = false;
+    for (const wchar_t *e = b; e < s + len; ++e) {
+      if (str) {
+        if (*e == L'\\')
+          ++e;
+        else if (*e == L'"')
+          str = false;
+        continue;
+      }
+      if (*e == L'"')
+        str = true;
+      else if (*e == L'{' || *e == L'[')
+        ++depth;
+      else if ((*e == L'}' || *e == L']') && --depth == 0) {
+        *start = (int)(b - s);
+        *end = (int)(e - s);
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+// The value of key field inside [rs, re]: [*vs, *ve).
+static bool TuneFindValue(const wchar_t *s, int rs, int re, const char *field, int *vs, int *ve) {
+  size_t fl = strlen(field);
+  for (int i = rs; i + (int)fl + 2 <= re; ++i) {
+    if (s[i] != L'"' || !WideIs(s + i + 1, field) || s[i + 1 + fl] != L'"')
+      continue;
+    int j = i + 2 + (int)fl;
+    while (j < re && JsonWs(s[j]))
+      ++j;
+    if (j >= re || s[j] != L':')
+      continue; // a value, not a key
+    ++j;
+    while (j < re && JsonWs(s[j]))
+      ++j;
+    int k = j;
+    if (s[k] == L'"') {
+      for (++k; k < re && s[k] != L'"'; ++k)
+        if (s[k] == L'\\')
+          ++k;
+      ++k;
+    } else {
+      while (k < re && s[k] != L',' && s[k] != L'}' && s[k] != L']' && !JsonWs(s[k]))
+        ++k;
+    }
+    if (k <= j)
+      return false;
+    *vs = j;
+    *ve = k;
+    return true;
+  }
+  return false;
+}
+
+typedef void(__fastcall *tFMemFreeTune)(void *p);
+#define RVA_FMEMORY_FREE_TUNE 0xBFC9C0 // FMemory::Free, the same as RVA_FMEMORY_FREE
+
+// Writes this table's changes into its JSON (an FString: data, num, max).
+static void TunePatchTable(const char *table, uint8_t *fstr) {
+  wchar_t *data = *(wchar_t **)fstr;
+  int num = *(int32_t *)(fstr + 8);
+  if (!data || num <= 1)
+    return;
+  int len = num - 1, total = 0, applied = 0;
+  wchar_t *work = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(len + 1));
+  if (!work)
+    return;
+  memcpy(work, data, sizeof(wchar_t) * (size_t)len);
+  work[len] = 0;
+  char missing[512];
+  int ml = 0;
+  missing[0] = 0;
+  for (int i = 0; i < g_tuneCount; ++i) {
+    TuneChange &c = g_tune[i];
+    if (strcmp(c.table, table) != 0)
+      continue;
+    ++total;
+    int rs, re, vs, ve;
+    if (!TuneFindRow(work, len, c.row, &rs, &re) || !TuneFindValue(work, rs, re, c.field, &vs, &ve)) {
+      if (ml < (int)sizeof missing - 100)
+        ml += _snprintf_s(missing + ml, sizeof missing - ml, _TRUNCATE, " %s.%s", c.row, c.field);
+      continue;
+    }
+    wchar_t rep[80];
+    int rlen = 0;
+    if (c.kind == 's')
+      rep[rlen++] = L'"';
+    for (const char *a = c.value; *a && rlen < 76; ++a)
+      rep[rlen++] = (wchar_t)(unsigned char)*a;
+    if (c.kind == 's')
+      rep[rlen++] = L'"';
+    int nlen = len - (ve - vs) + rlen;
+    wchar_t *next = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(nlen + 1));
+    if (!next)
+      continue;
+    memcpy(next, work, sizeof(wchar_t) * (size_t)vs);
+    memcpy(next + vs, rep, sizeof(wchar_t) * (size_t)rlen);
+    memcpy(next + vs + rlen, work + ve, sizeof(wchar_t) * (size_t)(len - ve));
+    next[nlen] = 0;
+    free(work);
+    work = next;
+    len = nlen;
+    c.applied = true;
+    ++applied;
+  }
+  if (applied) {
+    wchar_t *nb = (wchar_t *)((tFMemoryMalloc)(g_base + RVA_FMEMORY_MALLOC))(sizeof(wchar_t) * (size_t)(len + 1), 0);
+    if (nb) {
+      memcpy(nb, work, sizeof(wchar_t) * (size_t)(len + 1));
+      *(wchar_t **)fstr = nb;
+      *(int32_t *)(fstr + 8) = len + 1;
+      *(int32_t *)(fstr + 12) = len + 1;
+      ((tFMemFreeTune)(g_base + RVA_FMEMORY_FREE_TUNE))(data);
+    } else {
+      applied = 0;
+    }
+  }
+  free(work);
+  if (total)
+    Logf("tune: %s -- balancing version %s: %d of %d value(s) applied%s%s", table, g_tuneVersion, applied, total,
+         ml ? "; not found:" : "", missing);
+}
+
+// The Veteran / Legendary command ship gun rows (2026-11-25; operator: "lets
+// add the 2 missing rows"). The cooked DN_Weapons_OTS_DT has a row for
+// WP_ONS_AITargetH_weapon01_BP only, so every Veteran / Legendary Onslaught
+// host logged "Weapon Data for 'WP_ONS_AITargetH_weapon02_BP' Couldn't be
+// found" and "Couldn't find OTS data ... Trying in offline datatable" (462
+// lines on 2026-11-24) before HookWeaponGroupLoadRow's retry under weapon01's
+// name. Verified in the decompile: UYWeaponGroup::LoadWeaponDataTableRow
+// (0x518EE0) asks the tune manager first (0x3CA770 -> map +0x3A0, built by
+// 0x3D2130 keyed by each row's "Name") and the host fills that from this very
+// JSON (LoadBackupDataTablesFromAssets 0x3C83D0: GetTableAsJSON, parse, +0xD0).
+// So copies of weapon01's row under the two names make the lookup succeed at
+// the first step. A weapon row holds no projectile: the tier damage stays in
+// proj02 / proj03, as measured live with the retry (Veteran 150/300, Legendary
+// 200/500 asked). GUESS (as for the retry): the lost rows were copies of
+// weapon01's; the three Blueprints agree field for field.
+// Runs before the balancing patch, so a published change to these rows lands.
+static void AddCommandShipGunRows(uint8_t *fstr) {
+  static const char *src = "WP_ONS_AITargetH_weapon01_BP";
+  static const char *dst[2] = {"WP_ONS_AITargetH_weapon02_BP", "WP_ONS_AITargetH_weapon03_BP"};
+  wchar_t *data = *(wchar_t **)fstr;
+  int num = *(int32_t *)(fstr + 8);
+  if (!data || num <= 1)
+    return;
+  int len = num - 1, rs, re;
+  if (!TuneFindRow(data, len, src, &rs, &re)) {
+    Logf("command ship gun rows: %s not in DN_Weapons_OTS_DT's JSON -- nothing added", src);
+    return;
+  }
+  int rowLen = re - rs + 1;
+  int addLen = 0;
+  wchar_t *ins = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)(2 * (rowLen + 2) + 1));
+  if (!ins)
+    return;
+  char added[96];
+  added[0] = 0;
+  for (int i = 0; i < 2; ++i) {
+    int ds, de;
+    if (TuneFindRow(data, len, dst[i], &ds, &de))
+      continue; // the table has it (a different build): keep the game's
+    ins[addLen++] = L',';
+    ins[addLen++] = L'\n';
+    wchar_t *row = ins + addLen;
+    memcpy(row, data + rs, sizeof(wchar_t) * (size_t)rowLen);
+    addLen += rowLen;
+    // The row's "Name" value is its first mention of the name; the two names
+    // have weapon01's length, so it is renamed in place.
+    size_t nl = strlen(src);
+    for (int k = 0; k + (int)nl <= rowLen; ++k)
+      if (WideIs(row + k, src)) {
+        for (size_t c = 0; c < nl; ++c)
+          row[k + c] = (wchar_t)(unsigned char)dst[i][c];
+        break;
+      }
+    strcat_s(added, sizeof added, added[0] ? ", " : "");
+    strcat_s(added, sizeof added, dst[i] + 17); // "weapon02_BP"
+  }
+  if (!addLen) {
+    free(ins);
+    return;
+  }
+  // Inserted right after weapon01's row: inside the row array, so the JSON
+  // stays one array of row objects.
+  int nlen = len + addLen;
+  wchar_t *nb = (wchar_t *)((tFMemoryMalloc)(g_base + RVA_FMEMORY_MALLOC))(sizeof(wchar_t) * (size_t)(nlen + 1), 0);
+  if (!nb) {
+    free(ins);
+    return;
+  }
+  memcpy(nb, data, sizeof(wchar_t) * (size_t)(re + 1));
+  memcpy(nb + re + 1, ins, sizeof(wchar_t) * (size_t)addLen);
+  memcpy(nb + re + 1 + addLen, data + re + 1, sizeof(wchar_t) * (size_t)(len - re - 1));
+  nb[nlen] = 0;
+  free(ins);
+  *(wchar_t **)fstr = nb;
+  *(int32_t *)(fstr + 8) = nlen + 1;
+  *(int32_t *)(fstr + 12) = nlen + 1;
+  ((tFMemFreeTune)(g_base + RVA_FMEMORY_FREE_TUNE))(data);
+  Logf("command ship gun rows: added WP_ONS_AITargetH_%s to DN_Weapons_OTS_DT as copies of %s", added, src);
+}
+
+static void *__fastcall HookGetTableAsJSON(void *table, void *out, uint8_t flags) {
+  void *ret = g_origGetTableAsJSON(table, out, flags);
+  __try {
+    if (!table || !out || !IsReadable(table, sizeof(UObjectMin)))
+      return ret;
+    const char *name = NameText(((UObjectMin *)table)->Name);
+    if (!name || (strcmp(name, "DN_Weapons_OTS_DT") != 0 && strcmp(name, "DN_Projectile_OTS_DT") != 0 &&
+                  strcmp(name, "DN_Officers_OTS_DT") != 0))
+      return ret;
+    if (strcmp(name, "DN_Weapons_OTS_DT") == 0)
+      AddCommandShipGunRows((uint8_t *)out);
+    TuneFetchOnce();
+    if (g_tuneCount > 0) {
+      // Two cooked tables are called DN_Projectile_OTS_DT (Projectiles/ and
+      // Abilities/); the log names the package so a "not found" is readable.
+      UObjectMin *outer = ((UObjectMin *)table)->Outer;
+      const char *pkg = outer && IsReadable(outer, sizeof(UObjectMin)) ? NameText(outer->Name) : nullptr;
+      Logf("tune: patching %s (%s)", name, pkg ? pkg : "?");
+      TunePatchTable(name, (uint8_t *)out);
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("tune: EXCEPTION 0x%08X patching a table's JSON; it keeps the game's values", GetExceptionCode());
+  }
+  return ret;
+}
+
+// ---------------------------------------------------------------------------
+// Ceres Awakens: a tech cache's buff ends with its collector (on, PodTDM hosts
+// only; dn_host_no_ceres_buff_end.txt / DN_HOST_NO_CERES_BUFF_END=1 turns it
+// off). Added 2026-10-29.
+//
+// Grey Box's Ceres Awakens posts (2017 "Join the Harvest", 2020-06 "Ceres
+// Awakens"): "When you pick up a pod, every member of your team will get a
+// temporary boost ... A pod's effect will expire after 30 seconds--or when the
+// captain who collected it is destroyed." Only the 30 s half ran here: the
+// pod (AlliedBuffPod_Parent_Pickup_BP, bytecode read 2026-10-29) records
+// PickedUpPawn and PickedUpTeam, then for every pawn of that team calls
+// RemoveFeat(FeatToActivate), waits 0.2 s and calls AddFeat(FeatToActivate)
+// (BuffPod_Weapons / _Energy / _RapidFire / _Modules / _Health /
+// _MovementSpeed / _Armor; DN_Feats_BuffPod_OTS_DT gives each D(30)). Nothing
+// in the Blueprint, the exe or the feat rows watches the collector -- that was
+// server-side.
+//
+// So the mod hooks the AddFeat exec thunk (0x73EDF0, .pdata entry; Step()s the
+// FName through Stack->Object +0x18, then calls the body 0x337850). A Blueprint
+// call hands the caller's frame to the thunk, so Stack->Object is the pod.
+// Each buff pod feat added is remembered per team with the pod's
+// PickedUpPawn. When that pawn is killed (HookTdmKilled), the feat is removed
+// from every ship of its team (RemoveFeat body 0x359770, as the pod itself
+// calls it -- on ships without the feat too), unless a later cache of the
+// same kind refreshed it for that team. Log: "ceres: <feat> for team N,
+// collector <pawn>" and "ceres: collector <pawn> destroyed -- <feat> removed
+// from N ship(s) of team N".
+#define RVA_EXEC_ADD_FEAT 0x73EDF0
+#define OFF_FFRAME_OBJECT 0x18
+#define YGMT_POD_TDM 4
+#define CERES_BUFF_MS 30000 // the rows' D(30)
+static tExecThunk g_origExecAddFeat = nullptr;
+struct CeresBuff {
+  uint64_t feat;  // FName
+  void *collector;
+  DWORD at;
+};
+static CeresBuff g_ceresBuffs[2][8] = {};
+static SRWLOCK g_ceresLock = SRWLOCK_INIT;
+
+static bool HostIsPodTDM() {
+  const wchar_t *cmd = GetCommandLineW();
+  return cmd && wcsstr(cmd, L"-GameMode=PodTDM ") != nullptr;
+}
+static bool CeresBuffEndOn() {
+  static int s_on = -1;
+  if (s_on < 0)
+    s_on = SwitchOn("DN_HOST_NO_CERES_BUFF_END", "dn_host_no_ceres_buff_end.txt") ? 0 : 1;
+  return s_on == 1;
+}
+
+static void __fastcall HookExecAddFeat(void *comp, uint8_t *stack, void *result) {
+  void *pod = nullptr;
+  __try {
+    pod = stack ? *(void **)(stack + OFF_FFRAME_OBJECT) : nullptr;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    pod = nullptr;
+  }
+  g_origExecAddFeat(comp, stack, result);
+  __try {
+    if (!pod || !ClassChainContains((UObjectMin *)pod, "AlliedBuffPod_Parent_Pickup_BP"))
+      return;
+    static int offPawn = -2, offTeam = -2, offFeat = -2;
+    if (offPawn == -2) {
+      offPawn = PropOffset((UObjectMin *)pod, "PickedUpPawn");
+      offTeam = PropOffset((UObjectMin *)pod, "PickedUpTeam");
+      offFeat = PropOffset((UObjectMin *)pod, "FeatToActivate");
+      Logf("ceres: pod fields PickedUpPawn +0x%X PickedUpTeam +0x%X FeatToActivate +0x%X", offPawn, offTeam, offFeat);
+    }
+    if (offPawn < 0 || offTeam < 0 || offFeat < 0)
+      return;
+    uint8_t *p = (uint8_t *)pod;
+    void *collector = *(void **)(p + offPawn);
+    int team = p[offTeam];
+    uint64_t feat = *(uint64_t *)(p + offFeat);
+    if (!collector || (team != 1 && team != 2) || !feat)
+      return;
+    DWORD now = GetTickCount();
+    AcquireSRWLockExclusive(&g_ceresLock);
+    CeresBuff *slot = nullptr, *oldest = &g_ceresBuffs[team - 1][0];
+    for (auto &b : g_ceresBuffs[team - 1]) {
+      if (b.feat == feat) { slot = &b; break; }
+      if (b.at < oldest->at) oldest = &b;
+    }
+    if (!slot) slot = oldest;
+    bool fresh = slot->feat != feat || slot->collector != collector || now - slot->at > 1000;
+    slot->feat = feat;
+    slot->collector = collector;
+    slot->at = now;
+    ReleaseSRWLockExclusive(&g_ceresLock);
+    if (fresh) // once per pickup, not once per teammate
+      Logf("ceres: %s for team %d, collector %p (%s)", NameText(*(FNameMin *)&feat), team, collector,
+           ClassNameOf(collector));
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("ceres: EXCEPTION reading a buff pod");
+  }
+}
+
+
 
 static void InstallPostLoginHook() {
   g_spawnArmed = PostLoginSpawnEnabled();
@@ -8054,7 +10774,6 @@ static DWORD WINAPI Startup(LPVOID) {
   }
   Logf("battle server detected and enabled. module base 0x%llX",
        (unsigned long long)g_base);
-  InstallHostCrashHandler();
 
   if (MH_Initialize() != MH_OK) {
     Logf("MH_Initialize failed. Standing down.");
@@ -8074,16 +10793,9 @@ static DWORD WINAPI Startup(LPVOID) {
        "loadout lookup.",
        RVA_FIND_LOADOUT_BY_ID, target);
 
-  // The fleet tier write is disabled for good (see OFF_HIGHEST_FLEET). Say so
-  // if an old marker file is still asking for it.
-  g_fleetTierArmed = false;
-  if (FleetTierEnabled())
-    Logf("fleet tier: dn_host_fleet_tier.txt / DN_HOST_FLEET_TIER is set but "
-         "IGNORED -- it forced the pawn's orbit state. Use dn_host_dedicated.txt.");
-
   // Dedicated net mode. Installed here, before the map loads, so every
   // GetNetMode the orbit code asks is answered the same way.
-  if (DedicatedNetModeEnabled()) {
+  {
     void *nm = (void *)(g_base + RVA_NETDRIVER_GET_NET_MODE);
     if (MH_CreateHook((LPVOID)nm, (LPVOID)&HookGetNetMode, (LPVOID *)&g_origGetNetMode) != MH_OK ||
         MH_EnableHook(nm) != MH_OK) {
@@ -8095,10 +10807,6 @@ static DWORD WINAPI Startup(LPVOID) {
            "net driver now reports DEDICATED.",
            RVA_NETDRIVER_GET_NET_MODE, nm);
     }
-  } else {
-    Logf("net mode: dedicated OFF (create dn_host_dedicated.txt beside the "
-         "executable, or set DN_HOST_DEDICATED=1). The host stays a listen "
-         "server; players will not leave orbit.");
   }
 
   // Not switchable: without it a host dies whenever restrictions change.
@@ -8123,101 +10831,103 @@ static DWORD WINAPI Startup(LPVOID) {
     g_scoreProbeOn = true;
     InstallScoreProbe();
   }
-  if (!SwitchOn("DN_HOST_NO_SCORING", "dn_host_no_scoring.txt") &&
-      !SwitchOn("DN_HOST_NO_MODE_SCORING", "dn_host_no_mode_scoring.txt")) {
+  if (!SwitchOn("DN_HOST_NO_MODE_SCORING", "dn_host_no_mode_scoring.txt")) {
     InstallSwitchedHook("mode scoring manager A (CreateScoringEventManager)", RVA_SEM_CREATE_A,
                         (void *)&HookSemCreateA, (void **)&g_origSemCreateA);
     InstallSwitchedHook("mode scoring manager B (CreateScoringEventManager)", RVA_SEM_CREATE_B,
                         (void *)&HookSemCreateB, (void **)&g_origSemCreateB);
   }
-  if (!SwitchOn("DN_HOST_NO_SCORING", "dn_host_no_scoring.txt")) {
-    InstallSwitchedHook("scoring table (UYScoringEventManager::InitializeData)",
-                        RVA_SCORING_INIT_DATA, (void *)&HookScoringInitData,
-                        (void **)&g_origScoringInitData);
-    InstallSwitchedHook("scoring mode log (scoring table copy)", RVA_SCORING_COPY,
-                        (void *)&HookScoringCopy, (void **)&g_origScoringCopy);
-  } else
-    Logf("scoring: OFF (dn_host_no_scoring.txt / DN_HOST_NO_SCORING=1). Every "
-         "score stays 0.");
+  InstallSwitchedHook("scoring table (UYScoringEventManager::InitializeData)",
+                      RVA_SCORING_INIT_DATA, (void *)&HookScoringInitData,
+                      (void **)&g_origScoringInitData);
+  InstallSwitchedHook("scoring mode log (scoring table copy)", RVA_SCORING_COPY,
+                      (void *)&HookScoringCopy, (void **)&g_origScoringCopy);
+
+  InstallSwitchedHook("conquest capture (YCapturePoint::OnCaptured: point owner + capture score)",
+                      RVA_CP_ON_CAPTURED, (void *)&HookCpOnCaptured, (void **)&g_origCpOnCaptured);
+  if (!TeSpawnsEnabled())
+    Logf("te spawns: OFF (dn_host_no_te_spawns.txt / DN_HOST_NO_TE_SPAWNS=1)");
 
   if (!SwitchOn("DN_HOST_NO_EOM_TEAMPAGE_SKIP", "dn_host_no_eom_teampage_skip.txt"))
     InstallSwitchedHook("eom ui (host PvE team page setup skipped)", RVA_EOM_PVE_TEAMPAGE_SETUP,
                         (void *)&HookEomTeamPageSetup, (void **)&g_origEomTeamPageSetup);
-  if (!SwitchOn("DN_HOST_NO_EOM_STATS", "dn_host_no_eom_stats.txt"))
-    InstallSwitchedHook("eom stats (ClientStartEndOfMatchTransition)",
-                        RVA_CLIENT_START_EOM_TRANSITION,
-                        (void *)&HookClientStartEomTransition,
-                        (void **)&g_origClientStartEomTransition);
-  else
-    Logf("eom stats: OFF (dn_host_no_eom_stats.txt / DN_HOST_NO_EOM_STATS=1). "
-         "Clients will stop on a black screen at SetupUIWidgets.");
+  InstallSwitchedHook("eom stats (ClientStartEndOfMatchTransition)",
+                      RVA_CLIENT_START_EOM_TRANSITION,
+                      (void *)&HookClientStartEomTransition,
+                      (void **)&g_origClientStartEomTransition);
 
-  // The game-mode timer carries the proving-ground bots AND the per-second
-  // team/name/bot-balance pass (PlayersTick), so it installs if either is on.
-  g_bcAIArmed = BootcampAIEnabled();
-  g_botsBCOnly = SwitchOn("DN_HOST_BOTS_BC_ONLY", "dn_host_bots_bc_only.txt");
-  g_teamSyncArmed = !SwitchOn("DN_HOST_NO_TEAM_SYNC", "dn_host_no_team_sync.txt");
-  if (!g_bcAIArmed)
-    Logf("bc ai: OFF (create dn_host_bc_ai.txt beside the executable, or set "
-         "DN_HOST_BC_AI=1). The proving ground has no bots.");
-  Logf("team sync / names / bot balance: %s", g_teamSyncArmed ? "ON (game-mode timer)"
-       : "OFF (dn_host_no_team_sync.txt / DN_HOST_NO_TEAM_SYNC=1)");
-  if (g_bcAIArmed || g_teamSyncArmed)
-    InstallSwitchedHook("game-mode timer (bc ai, teams, names, bot balance)",
-                        RVA_GAMEMODE_MP_TIMER, (void *)&HookGameModeTimer,
-                        (void **)&g_origGameModeTimer);
+  // The game-mode timer carries the bots AND the per-second
+  // team/name/bot-balance pass (PlayersTick).
+  InstallSwitchedHook("game-mode timer (bc ai, teams, names, bot balance)",
+                      RVA_GAMEMODE_MP_TIMER, (void *)&HookGameModeTimer,
+                      (void **)&g_origGameModeTimer);
+  // Off with dn_host_no_net_stats.txt / DN_HOST_NO_NET_STATS=1: the one hook
+  // on the engine's per-frame network path. Drop the switch once a live
+  // match has logged sensible "net:" lines.
+  if (!SwitchOn("DN_HOST_NO_NET_STATS", "dn_host_no_net_stats.txt"))
+    InstallNetStatsHook();
+  else
+    Logf("net stats: OFF (dn_host_no_net_stats.txt / DN_HOST_NO_NET_STATS=1)");
   InstallSwitchedHook("squad behaviours (ReplaceNPCBehaviours)", RVA_SCENE_REPLACE_NPC_BEHAVIOURS, (void *)&HookSceneReplace,
                       (void **)&g_origSceneReplace);
   InstallSwitchedHook("bot setup 0x3678F0 (/spawn'd bots' targets)", 0x3678F0, (void *)&HookGmSetupAI,
                       (void **)&g_origGmSetupAI);
 
-  if (!SwitchOn("DN_HOST_NO_EVENT_XP", "dn_host_no_event_xp.txt"))
-    InstallSwitchedHook("original match xp (AssignScoringReward)", RVA_ASSIGN_SCORING_REWARD,
-                        (void *)&HookAssignScoringReward, (void **)&g_origAssignScoringReward);
-  else
-    Logf("event xp: OFF (dn_host_no_event_xp.txt / DN_HOST_NO_EVENT_XP=1). mmogbrain "
-         "pays its formula XP.");
+  InstallSwitchedHook("original match xp (AssignScoringReward)", RVA_ASSIGN_SCORING_REWARD,
+                      (void *)&HookAssignScoringReward, (void **)&g_origAssignScoringReward);
 
-  Logf("onslaught creeps: %s", OnslaughtCreepsEnabled() ? "ON (game-mode timer; Onslaught hosts only)"
-       : "OFF (dn_host_no_onslaught_creeps.txt / DN_HOST_NO_ONSLAUGHT_CREEPS=1)");
-  bool onsPoints = !SwitchOn("DN_HOST_NO_ONSLAUGHT_POINTS", "dn_host_no_onslaught_points.txt");
-  g_onsPointsOn = onsPoints;
-  Logf("te rounds: %s", TeRoundsOn() ? "ON (Team Elimination hosts: best of 3, fighters after a lost ship)"
-       : "OFF (dn_host_no_te_rounds.txt / DN_HOST_NO_TE_ROUNDS=1): Team Elimination plays as a deathmatch");
-  // Both modes ride on the same two hooks; each acts only on its own mode.
-  if (onsPoints || TeRoundsOn()) {
-    InstallSwitchedHook("onslaught points + te ships lost (TDM Killed)", RVA_TDM_KILLED,
-                        (void *)&HookTdmKilled, (void **)&g_origTdmKilled);
-    InstallSwitchedHook("winner by points / rounds (TDM leader)", RVA_TDM_DETERMINE_LEADER,
-                        (void *)&HookDetermineLeader, (void **)&g_origDetermineLeader);
-  }
-  if (!onsPoints)
-    Logf("onslaught points: OFF (dn_host_no_onslaught_points.txt / "
-         "DN_HOST_NO_ONSLAUGHT_POINTS=1). Onslaught ends at 30 kills.");
+  if (HostIsTE())
+    InstallTeHooks();
+  if (HostIsEscalation())
+    InstallEscalationHooks();
+  bool ceres = HostIsPodTDM() && CeresBuffEndOn();
+  if (ceres)
+    InstallSwitchedHook("ceres buffs end with their collector (AddFeat exec)", RVA_EXEC_ADD_FEAT,
+                        (void *)&HookExecAddFeat, (void **)&g_origExecAddFeat);
+  else if (HostIsPodTDM())
+    Logf("ceres: buffs outlive their collector (dn_host_no_ceres_buff_end.txt / DN_HOST_NO_CERES_BUFF_END=1)");
+  // These modes ride on the same two hooks; each acts only on its own mode.
+  InstallSwitchedHook("onslaught points + te ships lost (TDM Killed)", RVA_TDM_KILLED,
+                      (void *)&HookTdmKilled, (void **)&g_origTdmKilled);
+  InstallSwitchedHook("winner by points / rounds (TDM leader)", RVA_TDM_DETERMINE_LEADER,
+                      (void *)&HookDetermineLeader, (void **)&g_origDetermineLeader);
   InstallSwitchedHook("search manager null guard", 0x28CD20, (void *)&HookSearchNearest, (void **)&g_origSearchNearest);
   InstallSwitchedHook("search manager teardown (AI with it)", 0x27B150, (void *)&HookSearchManagerTeardown,
                       (void **)&g_origSearchManagerTeardown);
   InstallSwitchedHook("player start fallback (ChoosePlayerStart)", 0x36C1A0 /* RVA_CHOOSE_PLAYER_START */,
                       (void *)&HookChoosePlayerStart, (void **)&g_origChoosePlayerStart);
+  InstallSwitchedHook("team option (YGameMode_Multiplayer SetTeamFromName: \"1\"/\"2\"/\"3\" -> \"TEAMn\")",
+                      RVA_GM_SET_TEAM_FROM_NAME, (void *)&HookSetTeamFromName,
+                      (void **)&g_origSetTeamFromName);
 
-  if (!SwitchOn("DN_HOST_NO_ONS_GUN_ROWS", "dn_host_no_ons_gun_rows.txt"))
-    InstallSwitchedHook("command ship gun rows (LoadWeaponDataTableRow)", RVA_WEAPON_GROUP_LOAD_ROW,
-                        (void *)&HookWeaponGroupLoadRow, (void **)&g_origWeaponGroupLoadRow);
+  InstallSwitchedHook("command ship gun rows (LoadWeaponDataTableRow)", RVA_WEAPON_GROUP_LOAD_ROW,
+                      (void *)&HookWeaponGroupLoadRow, (void **)&g_origWeaponGroupLoadRow);
+  InstallSwitchedHook("balancing (GetTableAsJSON, /battle/tune)", RVA_GET_TABLE_AS_JSON,
+                      (void *)&HookGetTableAsJSON, (void **)&g_origGetTableAsJSON);
+  if (!SwitchOn("DN_HOST_NO_ONS_ABILITY_SLOTS", "dn_host_no_ons_ability_slots.txt"))
+    InstallSwitchedHook("onslaught ability slots (NPC controller values)", RVA_NPC_APPLY_CONTROL_VALUES,
+                        (void *)&HookNpcApplyControlValues, (void **)&g_origNpcApplyControlValues);
+  // Always hooked since 2026-11-05: the fair-play damage check rides on it;
+  // the switch now only silences the command ship gun log.
+  g_onsGunLog = !SwitchOn("DN_HOST_NO_ONS_GUN_LOG", "dn_host_no_ons_gun_log.txt");
+  InstallSwitchedHook(g_onsGunLog ? "fair-play damage check + command ship gun log (YPawn::TakeDamage)"
+                                  : "fair-play damage check (YPawn::TakeDamage; gun log off)",
+                      RVA_PAWN_TAKE_DAMAGE, (void *)&HookPawnTakeDamage, (void **)&g_origPawnTakeDamage);
 
   const char *featsWhy = "/turbo, /npc";
-  if ((HostIsHavoc() || HostIsHorde()) && !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt"))
+  if ((HostIsHavoc() || HostIsHorde()))
     InstallSwitchedHook("havoc director (compiled-out native exec thunk)", 0x74C640 /* RVA_EMPTY_EXEC_THUNK */,
                         (void *)&HookEmptyExecThunk, (void **)&g_origEmptyExecThunk);
-  if ((HostIsHavoc() || HostIsHorde()) && !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt"))
+  if ((HostIsHavoc() || HostIsHorde()))
     InstallSwitchedHook("havoc enemy list (compiled-out int-parm exec thunk)", 0x742E90 /* RVA_INT_PARM_EXEC_THUNK */,
                         (void *)&HookIntParmExecThunk, (void **)&g_origIntParmExecThunk);
-  if ((HostIsHavoc() || HostIsHorde()) && !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt"))
+  if ((HostIsHavoc() || HostIsHorde()))
     InstallSwitchedHook("havoc kill xp (compiled-out int+object exec thunk)", 0x740AF0 /* RVA_INT_OBJ_PARM_EXEC_THUNK */,
                         (void *)&HookIntObjParmExecThunk, (void **)&g_origIntObjParmExecThunk);
-  if (HostIsHavoc() && !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt"))
+  if (HostIsHavoc())
     InstallSwitchedHook("havoc ready up (ServerReadyUpPlayerForNextWave exec thunk)", 0x772650 /* RVA_HVC_READY_UP_THUNK */,
                         (void *)&HookHavocReadyUpThunk, (void **)&g_origHavocReadyUpThunk);
-  if (HostIsHavoc() && !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt"))
+  if (HostIsHavoc())
     InstallSwitchedHook("havoc unready (ServerUnReadyPlayerForNextWave exec thunk)", 0x774B40 /* RVA_HVC_UNREADY_THUNK */,
                         (void *)&HookHavocUnReadyThunk, (void **)&g_origHavocUnReadyThunk);
 
@@ -8229,7 +10939,7 @@ static DWORD WINAPI Startup(LPVOID) {
                         RVA_TELEPORT_INTO_LEVEL_THUNK, (void *)&HookTeleportThunk, (void **)&g_origTeleportThunk);
   InstallSwitchedHook("match ready up (ServerPlayerReadyUpForMatch exec thunk, log only)", RVA_READY_UP_FOR_MATCH_THUNK,
                       (void *)&HookReadyUpForMatchThunk, (void **)&g_origReadyUpForMatchThunk);
-  if (HostIsHavoc() && !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt")) {
+  if (HostIsHavoc()) {
     InstallSwitchedHook("havoc respawn ship gate (UYLoadoutManager loadout validity)", RVA_LOADOUT_IS_REGISTERED,
                         (void *)&HookLoadoutGate, (void **)&g_origLoadoutGate);
     InstallSwitchedHook("havoc respawn ship (UYLoadoutManager::ActivateLoadout)", RVA_ACTIVATE_LOADOUT,
@@ -8246,16 +10956,9 @@ static DWORD WINAPI Startup(LPVOID) {
                           (void *)&HookSpawnGate, (void **)&g_origSpawnGate);
     else
       Logf("havoc respawn block: OFF (dn_host_no_havoc_respawn_block.txt / DN_HOST_NO_HAVOC_RESPAWN_BLOCK=1)");
-    if (!HavocShipUpgradesOn())
-      Logf("havoc ship upgrades: OFF (dn_host_no_havoc_ship_upgrades.txt / DN_HOST_NO_HAVOC_SHIP_UPGRADES=1)");
     featsWhy = "havoc boosts, /turbo, /npc";
   }
-  if (!HostIsTurboTDM())
-    ;
-  else if (SwitchOn("DN_HOST_NO_GAME_MODIFIERS", "dn_host_no_game_modifiers.txt"))
-    Logf("turbo modifiers: OFF (dn_host_no_game_modifiers.txt / "
-         "DN_HOST_NO_GAME_MODIFIERS=1). Turbo TDM plays as plain TDM.");
-  else {
+  if (HostIsTurboTDM()) {
     g_turboTdmMods = true;
     featsWhy = "turbo modifiers, /turbo, /npc";
   }
@@ -8268,14 +10971,9 @@ static DWORD WINAPI Startup(LPVOID) {
   InstallSwitchedHook(featsLabel, RVA_FEATS_COMPONENT_BEGIN,
                       (void *)&HookFeatsBegin, (void **)&g_origFeatsBegin);
 
-  if (ShipPhysicsEnabled())
-    InstallSwitchedHook("ship physics (UYVehicleMovementComp view cull)",
-                        RVA_VEHICLE_VIEW_CULL_SETUP, (void *)&HookVehicleViewCull,
-                        (void **)&g_origVehicleViewCull);
-  else
-    Logf("ship physics: OFF (create dn_host_ship_physics.txt beside the "
-         "executable, or set DN_HOST_SHIP_PHYSICS=1). Player ships far from the "
-         "host's orbit camera are not simulated; players snap back.");
+  InstallSwitchedHook("ship physics (UYVehicleMovementComp view cull)",
+                      RVA_VEHICLE_VIEW_CULL_SETUP, (void *)&HookVehicleViewCull,
+                      (void **)&g_origVehicleViewCull);
 
   // On its own thread: InstallPostLoginHook waits for GObjects, and Startup
   // must return so the FindLoadoutByID hook above is live immediately.
@@ -8488,8 +11186,7 @@ static void LogProps(const char *tag, UObjectMin *obj, const char *const *names,
 }
 
 // ---------------------------------------------------------------------------
-// Havoc wave director (on by default on Havoc hosts; dn_host_no_havoc_director.txt
-// / DN_HOST_NO_HAVOC_DIRECTOR=1 turns it off).
+// Havoc wave director (Havoc hosts).
 //
 // Operator report 2026-10-13: Havoc loads, fighter swarms fight, but no wave
 // ever starts -- no big ships, no wave timer. The server half of the wave
@@ -9498,12 +12195,6 @@ static const int kHavocShipCount = (int)(sizeof kHavocShips / sizeof kHavocShips
 typedef void(__fastcall *tSpawnPlayer)(void *pc);
 typedef void(__fastcall *tWeakSet)(void *weak, void *obj);
 
-static bool HavocShipUpgradesOn() {
-  static int s_on = -1;
-  if (s_on < 0)
-    s_on = SwitchOn("DN_HOST_NO_HAVOC_SHIP_UPGRADES", "dn_host_no_havoc_ship_upgrades.txt") ? 0 : 1;
-  return s_on == 1;
-}
 static bool HavocIsShipWave(int wave) {
   for (const HavocShip &s : kHavocShips)
     if (s.wave > 0 && s.wave == wave)
@@ -9656,7 +12347,7 @@ static void HavocOfferUpgrades(uint8_t *gs) {
       continue;
     static const char kCats[3] = {'O', 'D', 'U'};
     int wave = *(int32_t *)(gs + OFF_HVC_GS_WAVE_INDEX);
-    bool ships = HavocShipUpgradesOn() && HavocIsShipWave(wave);
+    bool ships = HavocIsShipWave(wave);
     int cur = ships ? HavocShipByItem(HavocCurrentShipItem(pcs[i])) : -1;
     int next = cur >= 0 ? HavocShipByItem(kHavocShips[cur].nextTierId) : -1;
     for (int k = 0; k < 3; ++k) {
@@ -10392,7 +13083,17 @@ static int g_hvcPreparedWave = 0;
 
 static void HavocPickWaveModifiers(int wave, int mods[2]) {
   mods[0] = mods[1] = -1;
-  if (HavocIsBossWave(wave)) {
+  // The first wave plays without modifiers (2026-10-29). PS4 patch 4's notes:
+  // "Resolved an issue where Wave Modifiers in Havoc would not begin until
+  // Wave 5 instead of the intended Wave 2". Every DN_HavocModifiers_DT row has
+  // m_minWave 1 and this director numbers waves from 1 (the game state's wave
+  // index it writes, which the horde manager's loop also uses), so the rows
+  // alone put modifiers on wave 1 (live 2026-10-22: two on wave 1). GUESS: the
+  // original picked a wave's modifiers when the previous one ended, so there
+  // were none before the first.
+  if (wave <= 1) {
+    Logf("havoc: wave %d -- no wave modifiers (they begin at wave 2)", wave);
+  } else if (HavocIsBossWave(wave)) {
     mods[0] = HavocModifierIndex(L"BossWave");
   } else {
     for (int slot = 0; slot < 2; ++slot) {
@@ -10654,15 +13355,17 @@ static void HavocReportRuns(uint8_t *gs) {
 // one of them has not had a living ship yet this run (still choosing one, or
 // in the orbit intro) -- the run cannot be lost before everyone is in.
 static void *g_hvcSeenAlive[16];
+static bool HavocCapitalUp(uint8_t *pawn);
+static uint8_t *g_hvcGs = nullptr;
 static int HavocPlayersAlive(uint8_t *gs, int *humansOut) {
+  g_hvcGs = gs;
   uint8_t *pcs[16];
   int npc = HavocHumanPCs(gs, pcs, 16), alive = 0;
   bool allSeen = true;
   *humansOut = npc;
   for (int i = 0; i < npc; ++i) {
     uint8_t *pawn = IsReadable(pcs[i] + OFF_CONTROLLER_PAWN, 8) ? *(uint8_t **)(pcs[i] + OFF_CONTROLLER_PAWN) : nullptr;
-    bool up = pawn && IsReadable(pawn + OFF_PAWN_STATE, 1) && pawn[OFF_PAWN_STATE] != 2 &&
-              pawn[OFF_PAWN_STATE] != 3 && ClassChainContains((UObjectMin *)pawn, "YPawn");
+    bool up = HavocCapitalUp(pawn);
     int slot = -1, freeSlot = -1;
     for (int k = 0; k < 16; ++k) {
       if (g_hvcSeenAlive[k] == pcs[i])
@@ -10692,8 +13395,70 @@ static int HavocPlayersAlive(uint8_t *gs, int *humansOut) {
 // the director calls SpawnPlayer for every eliminated player still pending.
 // GUESS: a player is eliminated when their ship is destroyed while a wave is
 // in progress; one destroyed between waves respawns at once.
+//
+// Fighters while eliminated (2026-10-29; dn_host_no_havoc_jets.txt goes back
+// to holding the respawn). The respawn is not held any more: an eliminated
+// player flies a fighter jet until the wave ends, then gets the capital ship
+// back. Evidence:
+//   - GameState_Havoc_BP sets m_respawnFighterLoadoutFilter =
+//     VH_LoadoutFilter_Jets_DA (as TE's game state does).
+//   - The team respawn pool: every Havoc map's PVE_HordeManager_BP sets
+//     m_maxPlayerTeamRespawns = 0 for Recruit, Veteran and Legendary
+//     (HVC_Map1_P / HVC_Map2_P, YHordeModeRuleSet); the game state's
+//     m_playerTeamRespawnsLeft (+0x1EA8) was server-managed (constructor -1,
+//     no other writer in the exe).
+//   - The game state's own rule (GameState_Havoc vtable 0x2E9C9A0 +0x798,
+//     0x378670): while the match runs and m_playerTeamRespawnsLeft is 0, the
+//     player's loadout filter becomes m_respawnFighterLoadoutFilter (gs+0x1E50),
+//     else the Havoc filter (gs+0x2010). Only ReadyForJoining calls it (late
+//     joiners); the same rule at death time went with the server code.
+//   - Nothing in the exe reads m_canPlayersRespawnAsCapitalShipsAfterWave
+//     (gm+0xA50, 0) or m_refillPlayerTeamRespawnsAfterWave (+0xA51, 1).
+// So: a capital ship (EYShipClass 1..15) lost during a wave puts the jets
+// filter on the player (SetLoadoutsFilter 0x35B090, as TE does) and the
+// respawn goes through; at the wave's end the Havoc filter and the capital
+// loadout come back and ReplaceShipWithActiveLoadoutForNewRound (0x590B80)
+// swaps the fighter for it. The run is lost when no player has a living
+// CAPITAL ship. GUESS: the capital ship returns at every wave end (the flag
+// names say the pool refills after a wave, its size 0 says nothing returns
+// during one).
+#define RVA_SET_LOADOUTS_FILTER 0x35B090
+#define RVA_REPLACE_SHIP_NEW_ROUND 0x590B80
+typedef void(__fastcall *tSetLoadoutsFilter)(void *mgr, void *filter);
+typedef void(__fastcall *tPcVoid)(void *pc);
 tSpawnGate g_origSpawnGate = nullptr;
 static void *volatile g_hvcEliminated[16];
+static void *g_hvcCapital[16];  // the eliminated player's capital loadout
+// g_hvcGs: the Havoc game state, for the filters (set by HavocPlayersAlive)
+
+static bool HavocJetsOn() {
+  static int s_on = -1;
+  if (s_on < 0)
+    s_on = SwitchOn("DN_HOST_NO_HAVOC_JETS", "dn_host_no_havoc_jets.txt") ? 0 : 1;
+  return s_on == 1;
+}
+static void *HavocGsFilter(const char *name) {
+  if (!g_hvcGs)
+    return nullptr;
+  int off = PropOffset((UObjectMin *)g_hvcGs, name);
+  return off > 0 ? *(void **)(g_hvcGs + off) : nullptr;
+}
+static void HavocLogFilters() {
+  static uint8_t *s_logged = nullptr;
+  if (!g_hvcGs || s_logged == g_hvcGs || !HavocJetsOn())
+    return;
+  s_logged = g_hvcGs;
+  void *jets = HavocGsFilter("m_respawnFighterLoadoutFilter"), *def = HavocGsFilter("m_defaultLoadoutsFilter");
+  Logf("havoc: fighters while eliminated ON -- jets filter %s (+0x%X), Havoc filter %s (+0x%X)",
+       jets ? NameText(((UObjectMin *)jets)->Name) : "NONE", PropOffset((UObjectMin *)g_hvcGs, "m_respawnFighterLoadoutFilter"),
+       def ? NameText(((UObjectMin *)def)->Name) : "NONE", PropOffset((UObjectMin *)g_hvcGs, "m_defaultLoadoutsFilter"));
+}
+// A player ship that counts: alive and a capital ship, not a respawn jet.
+static bool HavocCapitalUp(uint8_t *pawn) {
+  return pawn && IsReadable(pawn + OFF_PAWN_STATE, 1) && pawn[OFF_PAWN_STATE] != 2 && pawn[OFF_PAWN_STATE] != 3 &&
+         ClassChainContains((UObjectMin *)pawn, "YPawn") &&
+         (!HavocJetsOn() || (pawn[OFF_PAWN_SHIP_CLASS] >= 1 && pawn[OFF_PAWN_SHIP_CLASS] <= 15));
+}
 
 static bool HavocRespawnBlockOn() {
   static int s_on = -1;
@@ -10730,7 +13495,7 @@ static struct {
 static bool TeOneLifeOn() {
   static int s_on = -1;
   if (s_on < 0)
-    s_on = SwitchOn("DN_HOST_TE_RESPAWN", "dn_host_te_respawn.txt") || TeRoundsOn() ? 0 : 1;
+    s_on = 0; // upstream's TE rounds are always on since f65a63f (2026-11-01) and supersede this
   return s_on == 1;
 }
 static bool TeIsOut(void *gm, void *pc) {
@@ -10817,6 +13582,18 @@ static uint32_t __fastcall HookSpawnGate(void *gm, void *pc) {
     }
     return 0;
   }
+  if (pc && HavocIsEliminated(pc) && HavocJetsOn()) {
+    // Respawn as a fighter: the filter is put back on first (in TE it held
+    // for one respawn only, the capital ship came back after a lost jet).
+    __try {
+      uint8_t *mgr = (uint8_t *)HavocLoadoutManager(pc);
+      void *jets = HavocGsFilter("m_respawnFighterLoadoutFilter");
+      if (mgr && jets)
+        ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, jets);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return g_origSpawnGate(gm, pc);
+  }
   if (pc && HavocIsEliminated(pc)) {
     static void *s_lastLogged = nullptr;
     if (s_lastLogged != pc) {
@@ -10830,22 +13607,33 @@ static uint32_t __fastcall HookSpawnGate(void *gm, void *pc) {
 
 // During a wave: a player seen with a living ship who now has none is out.
 static void HavocTrackEliminations(uint8_t *gs) {
+  HavocLogFilters();
   if (!HavocRespawnBlockOn())
     return;
   uint8_t *pcs[16];
   int npc = HavocHumanPCs(gs, pcs, 16);
   for (int i = 0; i < npc; ++i) {
     uint8_t *pawn = IsReadable(pcs[i] + OFF_CONTROLLER_PAWN, 8) ? *(uint8_t **)(pcs[i] + OFF_CONTROLLER_PAWN) : nullptr;
-    bool up = pawn && IsReadable(pawn + OFF_PAWN_STATE, 1) && pawn[OFF_PAWN_STATE] != 2 && pawn[OFF_PAWN_STATE] != 3;
+    bool up = HavocCapitalUp(pawn);
     bool seen = false;
     for (void *s : g_hvcSeenAlive)
       seen |= s == pcs[i];
     if (up || !seen || HavocIsEliminated(pcs[i]))
       continue;
-    for (auto &e : g_hvcEliminated)
-      if (!e) {
-        e = pcs[i];
-        Logf("havoc: %p eliminated -- ship lost during the wave, no respawn until it ends", pcs[i]);
+    for (int k = 0; k < 16; ++k)
+      if (!g_hvcEliminated[k]) {
+        g_hvcEliminated[k] = pcs[i];
+        if (!HavocJetsOn()) {
+          Logf("havoc: %p eliminated -- ship lost during the wave, no respawn until it ends", pcs[i]);
+          break;
+        }
+        uint8_t *mgr = (uint8_t *)HavocLoadoutManager(pcs[i]);
+        void *jets = HavocGsFilter("m_respawnFighterLoadoutFilter");
+        g_hvcCapital[k] = mgr && IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8) ? *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE) : nullptr;
+        if (mgr && jets)
+          ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, jets);
+        Logf("havoc: %p eliminated -- capital ship lost during the wave: fighters until it ends (jets filter %p, "
+             "capital loadout %p)", pcs[i], jets, g_hvcCapital[k]);
         break;
       }
   }
@@ -10853,14 +13641,36 @@ static void HavocTrackEliminations(uint8_t *gs) {
 
 // At the wave's end: everyone is back in; held spawns go through now.
 static void HavocReleaseEliminated() {
-  for (auto &e : g_hvcEliminated) {
-    void *pc = e;
-    e = nullptr;
+  for (int k = 0; k < 16; ++k) {
+    void *pc = g_hvcEliminated[k];
+    void *capital = g_hvcCapital[k];
+    g_hvcEliminated[k] = nullptr;
+    g_hvcCapital[k] = nullptr;
     if (!pc || !IsReadable((uint8_t *)pc + OFF_PC_SPAWN_PENDING, 1))
       continue;
     uint8_t *p = (uint8_t *)pc;
     void *pawn = IsReadable(p + OFF_CONTROLLER_PAWN, 8) ? *(void **)(p + OFF_CONTROLLER_PAWN) : nullptr;
     bool pending = p[OFF_PC_SPAWN_PENDING] != 0;
+    if (HavocJetsOn()) {
+      __try {
+        uint8_t *mgr = (uint8_t *)HavocLoadoutManager(pc);
+        if (mgr && IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8)) {
+          ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, HavocGsFilter("m_defaultLoadoutsFilter"));
+          if (capital && *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE) != capital)
+            ((tActivateLoadout)(g_base + RVA_ACTIVATE_LOADOUT))(mgr, capital, 1);
+        }
+        if (pending)
+          ((tSpawnPlayer)(g_base + RVA_SPAWN_PLAYER))(pc);
+        else
+          ((tPcVoid)(g_base + RVA_REPLACE_SHIP_NEW_ROUND))(pc);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Logf("havoc: EXCEPTION giving %p its capital ship back", pc);
+      }
+      void *now = IsReadable(p + OFF_CONTROLLER_PAWN, 8) ? *(void **)(p + OFF_CONTROLLER_PAWN) : nullptr;
+      Logf("havoc: %p back in a capital ship -- %s (ship %p -> %p, %s)", pc,
+           pending ? "respawn pending, spawned" : "fighter replaced", pawn, now, now ? ClassNameOf(now) : "none");
+      continue;
+    }
     if (pending) {
       __try {
         ((tSpawnPlayer)(g_base + RVA_SPAWN_PLAYER))(pc);
@@ -10875,8 +13685,7 @@ static void HavocReleaseEliminated() {
 }
 
 // ---------------------------------------------------------------------------
-// Team Elimination rounds (on; dn_host_no_te_rounds.txt / DN_HOST_NO_TE_ROUNDS=1
-// turns it off). Added 2026-10-25.
+// Team Elimination rounds. Added 2026-10-25.
 //
 // The rules, from the game's own text (en DreadGame.locres): "Team Elimination
 // is played in rounds. The first team to win 2 rounds wins the match." and "The
@@ -10900,11 +13709,14 @@ static void HavocReleaseEliminated() {
 //     here: m_rounds +0x1E28 (TArray of 0x18-byte rounds: +0 number, +4 winner
 //     team, +8 an array -- read by 0x3A08C0 and 0x369BB0),
 //     m_IsPerformingRoundTransition +0x1E90 (0x3A2440 reads it),
-//     m_respawnFighterLoadoutFilter +0x1E98, and the controller RPCs
-//     ClientPostRoundEnd (impl 0x574BA0), ClientPreRoundStart (0x573B40: clears
-//     the loadout filter, shows the last round's result from m_rounds against
-//     the player's team), ClientNewRoundStarts (0x573CD0: round timer at
-//     pc+0xC3C), ClientRespawnTeamElimination (0x573860).
+//     m_respawnFighterLoadoutFilter +0x1E98, and the controller RPCs (impls on
+//     the PC vtable 0x2EF6670; CORRECTED 2026-10-26, first read one slot off
+//     from 0x2EF6678): ClientPostRoundEnd (+0xF68, 0x573B40, no parameters:
+//     clears the loadout filter, shows the last round's result from m_rounds
+//     against the player's team), ClientPreRoundStart(preRoundStartDuration)
+//     (+0xF60, 0x573CD0, timer at pc+0xC3C), ClientNewRoundStarts(roundNumber,
+//     serverLateJoinState) (+0xF58, 0x573970: respawn step unless state 2),
+//     ClientRespawnTeamElimination(respawnTime) (+0xF78, 0x573E10).
 //   - The fighter switch is native: SetLoadoutsFilter 0x35B090 (manager,
 //     filter) adds the filter's loadouts and activates the first allowed one
 //     when the active loadout is not; a null filter clears it (0x33CF50). The
@@ -10947,6 +13759,16 @@ enum { TE_WAIT, TE_ROUND, TE_POST, TE_PRE, TE_DONE };
 struct TeElim {
   void *pc;
   void *capital; // the active loadout when the capital ship was lost
+  int cls;       // its ship class
+};
+struct TeKeep {
+  void *pc;
+  void *loadout; // the round winner's ship, kept for the next round
+};
+struct TeHudRow {
+  void *pri;
+  int cls;  // the last capital class seen
+  bool had; // had a capital ship this round
 };
 struct TeMatch {
   void *gm;
@@ -10954,15 +13776,14 @@ struct TeMatch {
   DWORD phaseAt, botsOffAt;
   bool seen[2]; // each team had a capital ship this round
   TeElim elim[16];
+  TeKeep keep[16];
+  void *ready[16]; // humans who readied up between rounds
+  int numReady;
+  TeHudRow hud[32];
+  int lastWinner;
+  bool postPending, endPending; // ClientPostRoundEnd (and the match end) wait one tick for m_rounds
 };
 static TeMatch g_te = {};
-
-static bool TeRoundsOn() {
-  static int s_on = -1;
-  if (s_on < 0)
-    s_on = SwitchOn("DN_HOST_NO_TE_ROUNDS", "dn_host_no_te_rounds.txt") ? 0 : 1;
-  return s_on == 1;
-}
 
 static uint8_t *TeGameState(uint8_t *gm) {
   if (!gm || !IsReadable(gm + OFF_GM_GAMESTATE, 8))
@@ -11017,6 +13838,146 @@ static int TeHumanPCs(uint8_t *gs, uint8_t **out, int max) {
   return n;
 }
 
+// ---------------------------------------------------------------------------
+// Network quality per player, once a minute (operator 2026-11-03: an
+// Onslaught match "was a bit laggy in the later stage"; host and client both
+// held ~60 fps, and nothing in the logs measured the network).
+//
+// UNetConnection::Tick (0x1A71830-, the UE 4.13 code) ends each stat period
+// (StatPeriod +0x348, ~1 s; StatUpdateTime +0x340) with AvgLag = LagAcc /
+// LagCount (+0x350 = +0x354 / +0x35C, seconds, round trip), the per-second
+// rates (+0x394 InBytesPerSecond, +0x398 OutBytesPerSecond, from InBytes
+// +0x384 / OutBytes +0x388) and then zeroes InPackets +0x38C, OutPackets
+// +0x390, InPacketsLost +0x3A4 and OutPacketsLost +0x3A8 (offsets from the
+// disassembly). So the counters are read just before the call and kept when
+// the period ended in it. Same game thread as the game-mode timer.
+#define RVA_NETCONN_TICK 0x1A71830
+#define OFF_NC_STAT_UPDATE_TIME 0x340
+#define OFF_NC_AVG_LAG 0x350
+#define OFF_NC_IN_PACKETS 0x38C
+#define OFF_NC_OUT_PACKETS 0x390
+#define OFF_NC_IN_BPS 0x394
+#define OFF_NC_OUT_BPS 0x398
+#define OFF_NC_IN_LOST 0x3A4
+#define OFF_NC_OUT_LOST 0x3A8
+#define NET_STATS_PERIOD_MS 60000
+
+struct NetStat {
+  void *conn;
+  int64_t inPk, outPk, inLost, outLost, inBps, outBps;
+  int periods, worstLostPeriod;
+  float lagSum, lagMax;
+};
+static NetStat g_netStats[32];
+
+typedef void(__fastcall *tNetConnTick)(void *conn);
+static tNetConnTick g_origNetConnTick = nullptr;
+
+static void __fastcall HookNetConnTick(void *conn) {
+  uint8_t *c = (uint8_t *)conn;
+  double before = 0;
+  int32_t inPk = 0, outPk = 0, inLost = 0, outLost = 0;
+  bool ok = false;
+  __try {
+    before = *(double *)(c + OFF_NC_STAT_UPDATE_TIME);
+    inPk = *(int32_t *)(c + OFF_NC_IN_PACKETS);
+    outPk = *(int32_t *)(c + OFF_NC_OUT_PACKETS);
+    inLost = *(int32_t *)(c + OFF_NC_IN_LOST);
+    outLost = *(int32_t *)(c + OFF_NC_OUT_LOST);
+    ok = true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+  g_origNetConnTick(conn);
+  if (!ok)
+    return;
+  __try {
+    if (*(double *)(c + OFF_NC_STAT_UPDATE_TIME) == before)
+      return; // the period goes on
+    NetStat *s = nullptr;
+    for (NetStat &e : g_netStats)
+      if (e.conn == conn) {
+        s = &e;
+        break;
+      }
+    if (!s)
+      for (NetStat &e : g_netStats)
+        if (!e.conn) {
+          e = NetStat{};
+          e.conn = conn;
+          s = &e;
+          break;
+        }
+    if (!s)
+      return;
+    float lag = *(float *)(c + OFF_NC_AVG_LAG);
+    s->inPk += inPk;
+    s->outPk += outPk;
+    s->inLost += inLost;
+    s->outLost += outLost;
+    s->inBps += *(int32_t *)(c + OFF_NC_IN_BPS);
+    s->outBps += *(int32_t *)(c + OFF_NC_OUT_BPS);
+    if (inLost + outLost > s->worstLostPeriod)
+      s->worstLostPeriod = inLost + outLost;
+    s->lagSum += lag;
+    if (lag > s->lagMax)
+      s->lagMax = lag;
+    s->periods++;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+
+static double NetPct(int64_t lost, int64_t total) { return total > 0 ? 100.0 * (double)lost / (double)total : 0.0; }
+
+// One line per connected player: round trip (the connection's AvgLag, and the
+// replicated PlayerState Ping, which UE stores as ms / 4), packets lost each
+// way and bandwidth, over the last minute.
+static void InstallNetStatsHook() {
+  InstallSwitchedHook("net stats per player (UNetConnection::Tick)", RVA_NETCONN_TICK,
+                      (void *)&HookNetConnTick, (void **)&g_origNetConnTick);
+}
+
+static void NetStatsTick(uint8_t *gm) {
+  static DWORD s_last = 0;
+  DWORD now = GetTickCount();
+  if (!g_origNetConnTick || now - s_last < NET_STATS_PERIOD_MS)
+    return;
+  s_last = now;
+  __try {
+    uint8_t *gs = IsReadable(gm + OFF_GM_GAMESTATE, 8) ? *(uint8_t **)(gm + OFF_GM_GAMESTATE) : nullptr;
+    uint8_t *pcs[32];
+    int n = gs ? TeHumanPCs(gs, pcs, 32) : 0;
+    for (int i = 0; i < n; ++i) {
+      void *conn = *(void **)(pcs[i] + OFF_PC_NETCONNECTION);
+      NetStat *s = nullptr;
+      for (NetStat &e : g_netStats)
+        if (e.conn == conn)
+          s = &e;
+      char pid[64];
+      if (!UrlOptionForController(pcs[i], L"DNPID=", pid, sizeof pid))
+        strcpy(pid, "?");
+      uint8_t *pri = *(uint8_t **)(pcs[i] + OFF_PC_PLAYER_STATE);
+      static int s_pingOff = -2;
+      if (s_pingOff == -2 && IsReadable(pri, sizeof(UObjectMin)))
+        s_pingOff = PropOffset((UObjectMin *)pri, "Ping"); // APlayerState::Ping
+      int repPing = s_pingOff >= 0 && IsReadable(pri + s_pingOff, 1) ? 4 * pri[s_pingOff] : -1;
+      if (!s || s->periods == 0) {
+        Logf("net: %s -- no stat period completed (PlayerState ping %d ms)", pid, repPing);
+        continue;
+      }
+      Logf("net: %s ping %d ms avg / %d ms worst (PlayerState %d ms) | lost in %lld of %lld (%.1f%%), "
+           "out %lld of %lld (%.1f%%), worst second %d | %lld / %lld KB/s in / out | %d s",
+           pid, (int)(1000.f * s->lagSum / s->periods), (int)(1000.f * s->lagMax), repPing,
+           (long long)s->inLost, (long long)(s->inPk + s->inLost), NetPct(s->inLost, s->inPk + s->inLost),
+           (long long)s->outLost, (long long)s->outPk, NetPct(s->outLost, s->outPk), s->worstLostPeriod,
+           (long long)(s->inBps / s->periods / 1024), (long long)(s->outBps / s->periods / 1024), s->periods);
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("net: EXCEPTION while logging");
+  }
+  // Start every minute afresh; a connection that is gone drops out here.
+  memset(g_netStats, 0, sizeof g_netStats);
+}
+
 // RPC parameters by type, in order; the names are logged once per function.
 struct TeRpcArgs {
   const wchar_t *fn;
@@ -11062,16 +14023,28 @@ static void TeSendAll(uint8_t *gs, const wchar_t *fn, int a0, int a1) {
 
 static void *TeLoadoutManager(void *pc) { return HavocLoadoutManager(pc); }
 
-// Appends the finished round to m_rounds (FMemory, as the engine's own arrays).
-static void TeRecordRound(uint8_t *gs, int number, int winner) {
+// m_rounds holds the round being PLAYED as its last entry, winner 0 until it
+// ends. The game's Predator scorer (0x3EFF60, "kill the whole enemy team by
+// yourself", a TE-only row) reads the last entry on every kill with no empty
+// check: its +8 array (16-byte kill records, matched against the killer) is
+// counted against the enemy team's size (GS +0x4F8/+0x4FC). With m_rounds
+// empty it reads entry -1, 8 bytes before a null pointer -- the host crash
+// "EXCEPTION_ACCESS_VIOLATION reading address 0xfffffff8" at the first
+// capital-ship kill of every TE match with a scoring table (7 hosts on
+// 2026-09-28/29, 2 more on 2026-10-26, each right after CaptainKill/FinalBlow).
+// Every other reader checks the count (0x57CD40, 0x3A08C0, 0x369BB0). The
+// kill records are not written here, so Predator never fires (GUESS: the
+// stripped game mode added them).
+// Appends a round entry (FMemory, as the engine's own arrays).
+static bool TeAppendRound(uint8_t *gs, int number, int winner) {
   uint8_t **data = (uint8_t **)(gs + OFF_GS_TE_ROUNDS);
   int32_t *num = (int32_t *)(gs + OFF_GS_TE_ROUNDS + 8), *max = num + 1;
   int n = *num;
   if (n < 0 || n > 32)
-    return;
+    return false;
   uint8_t *nb = (uint8_t *)((tFMemoryMalloc)(g_base + RVA_FMEMORY_MALLOC))((size_t)(n + 1) * TE_ROUND_SIZE, 0);
   if (!nb)
-    return;
+    return false;
   memset(nb, 0, (size_t)(n + 1) * TE_ROUND_SIZE);
   if (n && *data && IsReadable(*data, (size_t)n * TE_ROUND_SIZE))
     memcpy(nb, *data, (size_t)n * TE_ROUND_SIZE);
@@ -11084,6 +14057,34 @@ static void TeRecordRound(uint8_t *gs, int number, int winner) {
   *max = n + 1;
   if (old)
     ((tFMemoryFree)(g_base + RVA_FMEMORY_FREE))(old);
+  return true;
+}
+
+static uint8_t *TeLastRound(uint8_t *gs) {
+  uint8_t *data = *(uint8_t **)(gs + OFF_GS_TE_ROUNDS);
+  int n = *(int32_t *)(gs + OFF_GS_TE_ROUNDS + 8);
+  if (n < 1 || n > 33 || !data || !IsReadable(data, (size_t)n * TE_ROUND_SIZE))
+    return nullptr;
+  return data + (size_t)(n - 1) * TE_ROUND_SIZE;
+}
+
+// Makes round `number` the open last entry of m_rounds.
+static void TeOpenRound(uint8_t *gs, int number) {
+  uint8_t *last = TeLastRound(gs);
+  if (last && *(int32_t *)last == number)
+    return;
+  bool ok = TeAppendRound(gs, number, 0);
+  Logf("te: round %d entry opened in m_rounds (%d entries) -- the game's Predator scorer reads it on every kill%s",
+       number, *(int32_t *)(gs + OFF_GS_TE_ROUNDS + 8), ok ? "" : " -- FAILED");
+}
+
+// Writes the winner into the round's entry (appends it if it was not open).
+static void TeRecordRound(uint8_t *gs, int number, int winner) {
+  uint8_t *last = TeLastRound(gs);
+  if (last && *(int32_t *)last == number)
+    last[4] = (uint8_t)winner;
+  else
+    TeAppendRound(gs, number, winner);
 }
 
 static void TeForceNetUpdate(uint8_t *actor) {
@@ -11103,7 +14104,7 @@ static int TeRoundTimeSecs(uint8_t *gm) {
 
 // A human's capital ship was destroyed during a round: fighters until the next.
 static void TeOnShipKilled(void *gameMode, void *victimCtrl, int victimClass) {
-  if (!TeRoundsOn() || g_te.gm != gameMode || g_te.phase != TE_ROUND || victimClass < 1 || victimClass > 15)
+  if (g_te.gm != gameMode || g_te.phase != TE_ROUND || victimClass < 1 || victimClass > 15)
     return;
   uint8_t *gs = TeGameState((uint8_t *)gameMode);
   uint8_t *pc = (uint8_t *)victimCtrl;
@@ -11121,6 +14122,7 @@ static void TeOnShipKilled(void *gameMode, void *victimCtrl, int victimClass) {
   if (slot && slot->pc != pc) {
     slot->pc = pc;
     slot->capital = *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE);
+    slot->cls = victimClass;
   }
   ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, filter);
   TeRpcArgs a = {L"ClientRespawnTeamElimination", {0, 0}, 0, TeFirstSend(L"ClientRespawnTeamElimination")};
@@ -11145,25 +14147,532 @@ static void TeRestoreShips(uint8_t *gs) {
   (void)gs;
 }
 
+static void TeResetRoundState(uint8_t *gs);
+static bool TeSidesSwapped();
+static void TeSendTeamInfo(uint8_t *gs, bool force);
 static void TeStartRound(uint8_t *gm, uint8_t *gs, DWORD now) {
   g_te.round++;
+  TeOpenRound(gs, g_te.round);
   g_te.phase = TE_ROUND;
   g_te.phaseAt = now;
   g_te.seen[0] = g_te.seen[1] = false;
   gs[OFF_GS_TE_TRANSITION] = 0;
+  TeResetRoundState(gs);
   TeForceNetUpdate(gs);
-  TeSendAll(gs, L"ClientNewRoundStarts", TeRoundTimeSecs(gm), g_te.round);
-  Logf("te: round %d started (score %d-%d, %d s limit)", g_te.round, g_te.wins[0], g_te.wins[1], TeRoundTimeSecs(gm));
+  // (roundNumber, serverLateJoinState) -- the parameter names the first live
+  // match logged (2026-10-25). The client impl (PC vtable 0x2EF6670 +0xF58 =
+  // 0x573970) skips its respawn step when the late-join state is 2; 0 here.
+  TeSendAll(gs, L"ClientNewRoundStarts", g_te.round, 0);
+  Logf("te: round %d started (score %d-%d, %d s limit, sides %s)", g_te.round, g_te.wins[0], g_te.wins[1],
+       TeRoundTimeSecs(gm), TeSidesSwapped() ? "swapped" : "as placed");
+  TeSendTeamInfo(gs, true);
+}
+
+// ---------------------------------------------------------------------------
+// Team Elimination: sides, fighter spawns, the winners' ships, ready-up and the
+// team HUD (2026-10-29).
+//
+// The rules (Grey Box, "Dreadnought Patch Notes v1.1.0", 2017): "Winning team
+// of a round cannot change loadouts for next round", "Enemy ship classes are
+// set to unknown until you see them or a teammate calls them out", "Fighter
+// Jets respawn closer to the action", "Spawn locations are swapped between
+// rounds", "Players can ready-up between rounds to spawn faster".
+//
+// Verified in the exe and maps 2026-10-29:
+//   - YGameMode_TeamElimination has the switches for three of them,
+//     m_swapTeamsOnNewRound and m_disableShipSelectionForWinningTeam (bools,
+//     registered beside m_numberOfRoundsToWin), and nothing reads them. Its
+//     ctor (0x362790) sets only five empty FStrings (+0xA70..+0xA90, the
+//     "enemies remaining" voice templates -- empty, so there is nothing to
+//     play) and GameInfo_TE_BP only m_maxRoundTime 11, m_maxMatchTime 20,
+//     m_timeSinceDamageToShowLastTarget 30. So every TE setting reads 0 here.
+//   - Sides: every TE map's persistent level has 8 + 8 team capital starts
+//     tagged YGMF_TE (YPlayerStartTE_Team1/2) and 25..47 team-less YGMF_TE
+//     starts with m_onlyFighterJets (+0x425; Spawn_JetFighter). The new-round
+//     respawn the mod used, ReplaceShipWithActiveLoadoutForNewRound (0x590B80),
+//     calls SpawnNearActor(pc, active loadout id (+0xB0), pc, 0) (0x599470):
+//     near the controller's OWN position, wherever the player last was -- no
+//     sides at all from round 2 on. The server build chose the actor.
+//   - Fighter starts: the player-start chooser 0x36C1A0 skips every start with
+//     +0x425 set, so nothing in the exe ever uses the jet starts; and it takes
+//     the TDM / Conquest starts too (the mode check is the return-true stub).
+//   - Ready-up: ServerReadyUpPlayerForNextWave / ServerUnReadyPlayerForNextWave
+//     (exec thunks 0x772650 / 0x774B40) end in `ret` stubs (PC vtable +0x1070 /
+//     +0x1060): the server half is gone.
+//   - The team HUD: AYGameState_TE::ClientTeamEliminationPlayersChanged
+//     (NetMulticast, thunk 0x7475A0 -> GS vtable +0x830 = 0x390A60) takes a
+//     YTeamEliminationHUDTeamInfo of parallel arrays -- +0x08 m_playerID
+//     (FString), +0x18 m_classID (int32), +0x28 m_eliminated (uint8), +0x38
+//     m_spotted (uint8), +0x48 m_teamID (int32) -- and hands them to the HUD's
+//     team list (0x55B720 -> 0x4990C0), then marks each eliminated id
+//     (0x559010 -> 0x492270, ids compared case-insensitively; any unique string
+//     works). Nothing sends it. Spotting itself is native and live: the client's
+//     ServerSetPawnToSpotted (impl 0x592BB0) sets YPlayerReplicationInfo
+//     m_isSpotted (+0x94A, 0x5C2960) or the NPC one (+0x669, 0x2E21F0).
+//
+// So, on TE hosts:
+//   - new rounds put each human at a capital start of their side (the i-th
+//     player of a team at its i-th start, by name), sides swapped every other
+//     round; the old controller-position respawn is the fallback;
+//   - the chooser admits only YGMF_ALL / YGMF_TE starts (sides swapped as
+//     above), and for an eliminated player only the jet starts;
+//   - a human on the round's winning team gets the same ship back for the next
+//     round even if they picked another in the pre-round;
+//   - when every human has readied up in the pre-round, the round starts;
+//   - the team list goes to the clients whenever it changes: every player's
+//     class, team, spotted flag and whether they lost their capital ship this
+//     round; m_isSpotted is cleared for everyone at each round start.
+// GUESSES: the sides alternate every round (the notes say only "swapped
+// between rounds"); the chooser's own rating decides which jet start is
+// "closer to the action"; the ready-up RPC is the one the TE pre-round sends
+// (logged when it arrives); the winner's ship is restored on the server rather
+// than locked in the client's menu; clearing m_isSpotted per round; the HUD ids
+// are the player states' addresses.
+#define RVA_PC_SPAWN_NEAR_ACTOR 0x599470      // (pc, const loadout id*, AActor* near, bool)
+#define RVA_PC_AFTER_NEW_ROUND_SPAWN 0x5953A0 // what 0x590B80 tail-calls after it
+#define OFF_LOADOUT_ID 0xB0
+#define OFF_PRI_SPOTTED 0x94A
+#define OFF_PRI_SHIP_CLASS 0x941
+typedef void(__fastcall *tSpawnNearActor)(void *pc, void *loadoutId, void *nearActor, uint8_t flag);
+static bool TeIsEliminated(void *pc);
+
+static bool TeSpawnsEnabled() {
+  static int s_on = -1;
+  if (s_on < 0)
+    s_on = SwitchOn("DN_HOST_NO_TE_SPAWNS", "dn_host_no_te_spawns.txt") ? 0 : 1;
+  return s_on == 1;
+}
+static bool TeWinnerLockOn() {
+  static int s_on = -1;
+  if (s_on < 0)
+    s_on = SwitchOn("DN_HOST_NO_TE_WINNER_LOCK", "dn_host_no_te_winner_lock.txt") ? 0 : 1;
+  return s_on == 1;
+}
+static bool TeHudOn() {
+  static int s_on = -1;
+  if (s_on < 0)
+    s_on = SwitchOn("DN_HOST_NO_TE_HUD", "dn_host_no_te_hud.txt") ? 0 : 1;
+  return s_on == 1;
+}
+
+static bool IsTeamEliminationMode(void *gm) {
+  static void *s_gm = nullptr;
+  static bool s_te = false;
+  if (gm != s_gm) {
+    s_gm = gm;
+    s_te = gm && ClassChainContains((UObjectMin *)gm, "YGameMode_TeamElimination");
+  }
+  return s_te && TeSpawnsEnabled();
+}
+
+// The round whose sides apply now (in the pre-round, the next one).
+static int TeSideRound() { return g_te.phase == TE_PRE ? g_te.round + 1 : (g_te.round > 0 ? g_te.round : 1); }
+static bool TeSidesSwapped() { return g_te.gm && TeSideRound() % 2 == 0; }
+
+static const char *PrepareTeStarts(void *ctrl, int *hidden, int *ours) {
+  static uint8_t *s_all[1024];
+  int n = AllPlayerStarts(s_all, 1024);
+  *hidden = *ours = 0;
+  bool jets = g_te.phase == TE_ROUND && TeIsEliminated(ctrl);
+  bool swap = !jets && TeSidesSwapped();
+  for (int i = 0; i < n; ++i) {
+    uint8_t *ps = s_all[i];
+    uint8_t mode = ps[OFF_PS_GAME_MODE], team = ps[OFF_PS_TEAM];
+    bool jetStart = ps[OFF_PS_ONLY_JETS] != 0;
+    if (jets) {
+      if (mode == YGMF_TE && jetStart) {
+        if (ps[OFF_PS_ACTIVE]) {
+          PatchStart(ps, OFF_PS_ONLY_JETS, 0);
+          ++*ours;
+        }
+      } else if (ps[OFF_PS_ACTIVE]) {
+        PatchStart(ps, OFF_PS_ACTIVE, 0);
+        ++*hidden;
+      }
+      continue;
+    }
+    if (mode != YGMF_ALL && mode != YGMF_TE) {
+      if (ps[OFF_PS_ACTIVE]) {
+        PatchStart(ps, OFF_PS_ACTIVE, 0);
+        ++*hidden;
+      }
+      continue;
+    }
+    if (jetStart)
+      continue; // the game skips these for every other spawn
+    *ours += ps[OFF_PS_ACTIVE] ? 1 : 0;
+    if (swap && mode == YGMF_TE && (team == 1 || team == 2))
+      PatchStart(ps, OFF_PS_TEAM, (uint8_t)(3 - team));
+  }
+  return jets ? "TE jet" : swap ? "ALL/TE (sides swapped)" : "ALL/TE";
+}
+
+// The chooser (0x36C1A0) found no start under the TE rule. It drops every
+// start its blocked test (YPlayerStart vtable +0x5F0 = 0x5BBAE0) fails: the
+// start's m_inUseByPlayer (+0x440, cleared by its m_timerHandle_CoolDown
+// +0x430) is set, or a ship stands within m_radiusOfBlockByPawn (+0x41C) --
+// field names from the reflection registrar 0x7A87A0. Measured: from round 2
+// of every sides-swapped TE match since 2026-10-29, every spawn (each refilled
+// bot, and the human's own respawn ~1.6 s after the round started) found all
+// of its side blocked and the unfiltered fallback dropped it on a random
+// start anywhere on the map. Which half of the test blocks them is not known
+// yet (logged here). So this picks among the TE starts the rule left for the
+// spawning team -- the game mode's spawn team (+0x748) for a bot, else the
+// controller's (+0xC30), as the chooser reads them -- the one farthest from
+// every live ship, which is an unblocked one whenever one exists.
+#define OFF_GM_SPAWN_TEAM 0x748
+#define OFF_PS_IN_USE 0x440
+#define OFF_PS_BLOCK_RADIUS 0x41C
+#define YGMF_IGNORED_TEAM 4 // the chooser skips starts with m_team 4
+static void *TePickStart(void *gm, void *ctrl, int *cands, int *inUse, int *nearShip) {
+  *cands = *inUse = *nearShip = 0;
+  int team = (int)*(uint32_t *)((uint8_t *)gm + OFF_GM_SPAWN_TEAM);
+  if (!team && ctrl && IsReadable((uint8_t *)ctrl + 0xC30, 1))
+    team = ((uint8_t *)ctrl)[0xC30];
+  static float s_ships[512][3];
+  int ns = 0;
+  uint8_t *base = (uint8_t *)g_base;
+  if (IsReadable(base + RVA_SHIP_LIST, 16)) {
+    void **arr = *(void ***)(base + RVA_SHIP_LIST);
+    int n = *(int32_t *)(base + RVA_SHIP_LIST + 8);
+    if (n > 0 && n <= 512 && IsReadable(arr, (size_t)n * 8))
+      for (int i = 0; i < n; ++i) {
+        uint8_t *p = (uint8_t *)arr[i];
+        if (p && IsReadable(p + OFF_PAWN_STATE, 1) && p[OFF_PAWN_STATE] != 2 && p[OFF_PAWN_STATE] != 3 &&
+            ActorLocationRoot(p, s_ships[ns]))
+          ++ns;
+      }
+  }
+  static uint8_t *s_all[1024];
+  int n = AllPlayerStarts(s_all, 1024);
+  uint8_t *best = nullptr;
+  float bestD = -1.f;
+  for (int i = 0; i < n; ++i) {
+    uint8_t *ps = s_all[i];
+    int t = ps[OFF_PS_TEAM];
+    // TE starts only: the rule's YGMF_ALL starts include the orbit starts
+    // (Orbit_YPlayerStart_T1/T2, smoke 2026-11-02), which are not in the arena.
+    if (ps[OFF_PS_GAME_MODE] != YGMF_TE || !ps[OFF_PS_ACTIVE] || ps[OFF_PS_ONLY_JETS] || t == YGMF_IGNORED_TEAM ||
+        (t && t != team))
+      continue;
+    float at[3];
+    if (!ActorLocationRoot(ps, at))
+      continue;
+    ++*cands;
+    if (*(void **)(ps + OFF_PS_IN_USE))
+      ++*inUse;
+    float d = 3.4e38f;
+    for (int k = 0; k < ns; ++k) {
+      float dx = s_ships[k][0] - at[0], dy = s_ships[k][1] - at[1], dz = s_ships[k][2] - at[2];
+      float d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < d)
+        d = d2;
+    }
+    float r = *(float *)(ps + OFF_PS_BLOCK_RADIUS);
+    if (d < r * r)
+      ++*nearShip;
+    if (d > bestD) {
+      bestD = d;
+      best = ps;
+    }
+  }
+  return best;
+}
+
+// One side's TE capital starts, by name.
+static int TeSideStarts(int team, uint8_t **out, int cap) {
+  static uint8_t *s_all[1024];
+  int n = AllPlayerStarts(s_all, 1024), k = 0;
+  for (int i = 0; i < n && k < cap; ++i) {
+    uint8_t *ps = s_all[i];
+    if (ps[OFF_PS_GAME_MODE] == YGMF_TE && ps[OFF_PS_TEAM] == team && !ps[OFF_PS_ONLY_JETS])
+      out[k++] = ps;
+  }
+  for (int a = 1; a < k; ++a)
+    for (int b = a; b > 0; --b) {
+      const char *x = NameText(((UObjectMin *)out[b - 1])->Name), *y = NameText(((UObjectMin *)out[b])->Name);
+      int nx = ((UObjectMin *)out[b - 1])->Name.Number, ny = ((UObjectMin *)out[b])->Name.Number;
+      int c = x && y ? strcmp(x, y) : 0;
+      if (c < 0 || (c == 0 && nx <= ny))
+        break;
+      uint8_t *t = out[b];
+      out[b] = out[b - 1];
+      out[b - 1] = t;
+    }
+  return k;
+}
+
+static int TePcTeam(uint8_t *pc) {
+  uint8_t *pri = IsReadable(pc + OFF_PC_PLAYER_STATE, 8) ? *(uint8_t **)(pc + OFF_PC_PLAYER_STATE) : nullptr;
+  int t = pri && IsReadable(pri + OFF_PRI_TEAM, 1) ? pri[OFF_PRI_TEAM] : 0;
+  return t == 1 || t == 2 ? t : 0;
+}
+
+// The new-round spawn of 0x590B80, near the given start instead of the controller.
+static bool TeSpawnAt(void *pc, uint8_t *start) {
+  uint8_t *mgr = (uint8_t *)TeLoadoutManager(pc);
+  uint8_t *lo = mgr && IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8) ? *(uint8_t **)(mgr + OFF_LOADOUT_MGR_ACTIVE) : nullptr;
+  if (!lo || !start || !IsReadable(lo + OFF_LOADOUT_ID, 8))
+    return false;
+  ((tSpawnNearActor)(g_base + RVA_PC_SPAWN_NEAR_ACTOR))(pc, lo + OFF_LOADOUT_ID, start, 0);
+  ((tPcVoid)(g_base + RVA_PC_AFTER_NEW_ROUND_SPAWN))(pc);
+  return true;
+}
+
+// The round's winners keep their ship: remembered at the round's end.
+static void TeRememberWinners(uint8_t *gs, int winner) {
+  memset(g_te.keep, 0, sizeof g_te.keep);
+  g_te.lastWinner = winner;
+  if (!winner || !TeWinnerLockOn())
+    return;
+  uint8_t *pcs[16];
+  int n = TeHumanPCs(gs, pcs, 16), k = 0;
+  for (int i = 0; i < n && k < 16; ++i) {
+    if (TePcTeam(pcs[i]) != winner)
+      continue;
+    void *lo = nullptr;
+    for (auto &e : g_te.elim)
+      if (e.pc == pcs[i])
+        lo = e.capital;
+    if (!lo) {
+      uint8_t *mgr = (uint8_t *)TeLoadoutManager(pcs[i]);
+      lo = mgr && IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8) ? *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE) : nullptr;
+    }
+    if (lo)
+      g_te.keep[k++] = {pcs[i], lo};
+  }
+  Logf("te: round %d winners (team %d): %d human ship(s) kept for the next round", g_te.round, winner, k);
+}
+static void TeApplyKeep(void *pc) {
+  for (auto &k : g_te.keep) {
+    if (k.pc != pc || !k.loadout)
+      continue;
+    uint8_t *mgr = (uint8_t *)TeLoadoutManager(pc);
+    void *now = mgr && IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8) ? *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE) : nullptr;
+    if (mgr && now != k.loadout) {
+      ((tActivateLoadout)(g_base + RVA_ACTIVATE_LOADOUT))(mgr, k.loadout, 1);
+      Logf("te: %p won the last round -- its pick %p undone, ship %p kept", pc, now, k.loadout);
+    }
+  }
+}
+
+// Ready-up between rounds.
+static bool TeAllReady(uint8_t *gs) {
+  uint8_t *pcs[16];
+  int n = TeHumanPCs(gs, pcs, 16);
+  if (n == 0)
+    return false;
+  for (int i = 0; i < n; ++i) {
+    bool r = false;
+    for (int j = 0; j < g_te.numReady; ++j)
+      r |= g_te.ready[j] == pcs[i];
+    if (!r)
+      return false;
+  }
+  return true;
+}
+static void TeSetReady(void *pc, bool ready) {
+  if (!g_te.gm)
+    return;
+  int at = -1;
+  for (int j = 0; j < g_te.numReady; ++j)
+    if (g_te.ready[j] == pc)
+      at = j;
+  if (ready && at < 0 && g_te.numReady < 16)
+    g_te.ready[g_te.numReady++] = pc;
+  if (!ready && at >= 0)
+    g_te.ready[at] = g_te.ready[--g_te.numReady];
+  uint8_t *gs = TeGameState((uint8_t *)g_te.gm);
+  uint8_t *pcs[16];
+  int n = gs ? TeHumanPCs(gs, pcs, 16) : 0;
+  Logf("te: %p %s (phase %d, round %d; %d of %d humans ready)", pc, ready ? "READY for the next round" : "not ready",
+       g_te.phase, g_te.round, g_te.numReady, n);
+}
+#define RVA_EXEC_SERVER_READY_NEXT_WAVE 0x772650
+#define RVA_EXEC_SERVER_UNREADY_NEXT_WAVE 0x774B40
+static tExecThunk g_origExecReadyNextWave = nullptr, g_origExecUnReadyNextWave = nullptr;
+static void __fastcall HookExecReadyNextWave(void *pc, uint8_t *stack, void *result) {
+  g_origExecReadyNextWave(pc, stack, result);
+  __try {
+    TeSetReady(pc, true);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+static void __fastcall HookExecUnReadyNextWave(void *pc, uint8_t *stack, void *result) {
+  g_origExecUnReadyNextWave(pc, stack, result);
+  __try {
+    TeSetReady(pc, false);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+
+
+// The team HUD.
+struct TeTeamInfoArgs {
+  FStringMin ids[32];
+  wchar_t idbuf[32][24];
+  int32_t cls[32], team[32];
+  uint8_t elim[32], spotted[32];
+  int n;
+};
+static UObjectMin *g_teTeamInfoProp = nullptr;
+static void TeTeamInfoLayout(int off[5]) {
+  static int s_off[5] = {0x08, 0x18, 0x28, 0x38, 0x48}, s_done = 0;
+  static const char *kNames[5] = {"m_playerID", "m_classID", "m_eliminated", "m_spotted", "m_teamID"};
+  if (!s_done && g_teTeamInfoProp) {
+    s_done = 1;
+    for (int k = 0x70; k <= 0x80; k += 8) {
+      UObjectMin *st = IsReadable((uint8_t *)g_teTeamInfoProp + k, 8) ? *(UObjectMin **)((uint8_t *)g_teTeamInfoProp + k) : nullptr;
+      if (!st || !IsReadable(st, 0x40) || strcmp(ClassNameOf(st), "ScriptStruct"))
+        continue;
+      for (UObjectMin *f = *(UObjectMin **)((uint8_t *)st + 0x38); f && IsReadable(f, 0x58);
+           f = *(UObjectMin **)((uint8_t *)f + 0x28)) {
+        const char *nm = NameText(f->Name);
+        for (int j = 0; j < 5; ++j)
+          if (nm && !strcmp(nm, kNames[j]))
+            s_off[j] = (int)*(uint32_t *)((uint8_t *)f + 0x50);
+      }
+      Logf("te: YTeamEliminationHUDTeamInfo (struct at UStructProperty +0x%X): m_playerID +0x%X, m_classID +0x%X, "
+           "m_eliminated +0x%X, m_spotted +0x%X, m_teamID +0x%X", k, s_off[0], s_off[1], s_off[2], s_off[3], s_off[4]);
+      break;
+    }
+  }
+  for (int j = 0; j < 5; ++j)
+    off[j] = s_off[j];
+}
+static void FillTeTeamInfo(uint8_t *parms, const char *pc, const char *pn, uint32_t off, void *ctx) {
+  TeTeamInfoArgs *a = (TeTeamInfoArgs *)ctx;
+  if (strcmp(pc, "StructProperty") || off + 0x58 > 256)
+    return;
+  int o[5];
+  TeTeamInfoLayout(o);
+  uint8_t *s = parms + off;
+  void *arrays[5] = {a->ids, a->cls, a->elim, a->spotted, a->team};
+  for (int j = 0; j < 5; ++j) {
+    *(void **)(s + o[j]) = a->n ? arrays[j] : nullptr;
+    *(int32_t *)(s + o[j] + 8) = a->n;
+    *(int32_t *)(s + o[j] + 12) = a->n;
+  }
+}
+static TeHudRow *TeHudRowFor(void *pri) {
+  TeHudRow *free = nullptr;
+  for (auto &r : g_te.hud) {
+    if (r.pri == pri)
+      return &r;
+    if (!r.pri && !free)
+      free = &r;
+  }
+  if (free)
+    *free = {pri, 0, false};
+  return free;
+}
+static void TeSendTeamInfo(uint8_t *gs, bool force) {
+  if (!TeHudOn() || !IsReadable(gs + OFF_GS_PLAYER_ARRAY, 16))
+    return;
+  uint8_t **arr = *(uint8_t ***)(gs + OFF_GS_PLAYER_ARRAY);
+  int count = *(int32_t *)(gs + OFF_GS_PLAYER_ARRAY + 8);
+  if (count < 0 || count > 256 || (count && !IsReadable(arr, (size_t)count * 8)))
+    return;
+  static TeTeamInfoArgs a;
+  memset(&a, 0, sizeof a);
+  int elimN = 0, spottedN = 0;
+  for (int i = 0; i < count && a.n < 32; ++i) {
+    uint8_t *pri = arr[i];
+    if (!IsReadable(pri, OFF_PRI_SPOTTED + 1) || !ClassChainContains((UObjectMin *)pri, "YPlayerReplicationInfo"))
+      continue;
+    int team = pri[OFF_PRI_TEAM];
+    if (team != 1 && team != 2)
+      continue;
+    uint8_t *ctrl = IsReadable(pri + OFF_ACTOR_OWNER, 8) ? *(uint8_t **)(pri + OFF_ACTOR_OWNER) : nullptr;
+    uint8_t *pawn = ctrl && IsReadable(ctrl + OFF_CONTROLLER_PAWN, 8) ? *(uint8_t **)(ctrl + OFF_CONTROLLER_PAWN) : nullptr;
+    int pcls = pawn && IsReadable(pawn + OFF_PAWN_STATE, 1) ? pawn[OFF_PAWN_SHIP_CLASS] : 0;
+    bool live = pcls >= 1 && pcls <= 15 && pawn[OFF_PAWN_STATE] != 2 && pawn[OFF_PAWN_STATE] != 3;
+    TeHudRow *row = TeHudRowFor(pri);
+    if (row && live) {
+      row->had = true;
+      row->cls = pcls;
+    }
+    int k = a.n++;
+    swprintf(a.idbuf[k], 24, L"%llX", (unsigned long long)(uintptr_t)pri);
+    a.ids[k] = {a.idbuf[k], (int32_t)wcslen(a.idbuf[k]) + 1, 24};
+    a.cls[k] = row && row->cls ? row->cls : pri[OFF_PRI_SHIP_CLASS];
+    a.team[k] = team;
+    a.elim[k] = g_te.phase == TE_ROUND && row && row->had && !live ? 1 : 0;
+    a.spotted[k] = pri[OFF_PRI_SPOTTED] ? 1 : 0;
+    elimN += a.elim[k];
+    spottedN += a.spotted[k];
+  }
+  static uint32_t s_lastSig = 0xFFFFFFFF;
+  uint32_t sig = (uint32_t)a.n * 2654435761u;
+  for (int i = 0; i < a.n; ++i) {
+    sig = (sig ^ (uint32_t)(a.cls[i] << 4 | a.team[i] << 2 | a.elim[i] << 1 | a.spotted[i])) * 16777619u;
+    for (const wchar_t *c = a.idbuf[i]; *c; ++c)
+      sig = (sig ^ (uint32_t)*c) * 16777619u;
+  }
+  if (!force && sig == s_lastSig)
+    return;
+  s_lastSig = sig;
+  if (!g_teTeamInfoProp) {
+    FNameMin nm = {};
+    ((tFNameCtor)(g_base + RVA_FNAME_CTOR_WIDE))(&nm, L"ClientTeamEliminationPlayersChanged", 1);
+    void *fn = ((tFindFunctionChecked)(g_base + RVA_FIND_FUNCTION_CHECKED))(gs, *(uint64_t *)&nm);
+    g_teTeamInfoProp = fn && IsReadable((uint8_t *)fn + 0x40, 8) ? *(UObjectMin **)((uint8_t *)fn + 0x38) : nullptr;
+  }
+  bool sent = CallNamed(gs, L"ClientTeamEliminationPlayersChanged", FillTeTeamInfo, &a);
+  Logf("te: team HUD -> %d player(s), %d eliminated, %d spotted%s", a.n, elimN, spottedN,
+       sent ? "" : " -- ClientTeamEliminationPlayersChanged NOT FOUND");
+}
+
+// Round start: nobody has lost a ship yet, nobody is spotted. GUESS: the reset.
+static void TeResetRoundState(uint8_t *gs) {
+  for (auto &r : g_te.hud)
+    r.had = false;
+  g_te.numReady = 0;
+  if (!IsReadable(gs + OFF_GS_PLAYER_ARRAY, 16))
+    return;
+  uint8_t **arr = *(uint8_t ***)(gs + OFF_GS_PLAYER_ARRAY);
+  int count = *(int32_t *)(gs + OFF_GS_PLAYER_ARRAY + 8);
+  if (count < 0 || count > 256 || (count && !IsReadable(arr, (size_t)count * 8)))
+    return;
+  for (int i = 0; i < count; ++i)
+    if (IsReadable(arr[i], OFF_PRI_SPOTTED + 1) && ClassChainContains((UObjectMin *)arr[i], "YPlayerReplicationInfo") &&
+        arr[i][OFF_PRI_SPOTTED]) {
+      arr[i][OFF_PRI_SPOTTED] = 0;
+      TeForceNetUpdate(arr[i]);
+    }
+}
+
+// The round's result banner. ClientPostRoundEnd (0x573B40) shows victory or
+// defeat only when the LAST m_rounds entry's winner (+4) is 1 or 2 -- anything
+// else is "Draw" -- and it reads the client's replicated copy. Sent in the same
+// tick as the winner was written, the RPC beat the game state's next update:
+// the first live round won 7-0 showed "Draw" (2026-11-02). So the winner is
+// written and the game state flushed at the round's end, and the RPC (and, for
+// the deciding round, the match end) follows a tick later. GUESS: one second
+// is enough for the property to arrive first.
+static void TeSendPostRoundEnd(uint8_t *gm, uint8_t *gs) {
+  g_te.postPending = false;
+  uint8_t *last = TeLastRound(gs);
+  Logf("te: round %d result sent (m_rounds last entry: round %d, winner %d)", g_te.round, last ? *(int32_t *)last : -1,
+       last ? last[4] : -1);
+  TeSendAll(gs, L"ClientPostRoundEnd", TeSeconds(gm, OFF_GM_TE_POST_ROUND, 8), 0);
+  if (g_te.endPending) {
+    g_te.endPending = false;
+    Logf("te: ending the match");
+    void **vt = *(void ***)gm;
+    ((void(__fastcall *)(void *))vt[VT_GM_END_MATCH / 8])(gm);
+  }
 }
 
 // Every second, from the game-mode timer.
 static void TeRoundsTick(uint8_t *gm) {
-  if (!TeRoundsOn())
-    return;
   __try {
     uint8_t *gs = TeGameState(gm);
     if (!gs)
       return;
+    // Crash guard, on every TE host: never an empty m_rounds.
+    if (!TeLastRound(gs))
+      TeOpenRound(gs, g_te.gm == gm && g_te.round > 0 ? g_te.round : 1);
     DWORD now = GetTickCount();
     if (g_te.gm != gm) {
       memset(&g_te, 0, sizeof g_te);
@@ -11178,11 +14687,77 @@ static void TeRoundsTick(uint8_t *gm) {
     }
     int alive[2];
     TeCountShips(alive);
+    if (gs[OFF_GS_MATCH_RUNNING] && g_te.phase != TE_DONE)
+      TeSendTeamInfo(gs, false);
+    if (g_te.postPending && now - g_te.phaseAt >= 1000)
+      TeSendPostRoundEnd(gm, gs);
     switch (g_te.phase) {
-    case TE_WAIT:
+    case TE_WAIT: {
+      // Smoke only (dn_host_te_smoke.txt): start the match 20 s in with nobody
+      // joined, then report the side starts and send the team HUD once.
+      static void *s_smoke = nullptr;
+      static DWORD s_armedAt = 0;
+      if (s_smoke != gm && SwitchOn("DN_HOST_TE_SMOKE", "dn_host_te_smoke.txt")) {
+        if (!s_armedAt)
+          s_armedAt = now;
+        if (!gs[OFF_GS_MATCH_RUNNING] && now - s_armedAt > 20000) {
+          Logf("te: SMOKE -- starting match %p with nobody joined", gm);
+          ((void(__fastcall *)(void *))(*(void ***)gm)[0x660 / 8])(gm);
+          ((void(__fastcall *)(void *, char))(g_base + 0x380F70))(gs, 1);
+        } else if (gs[OFF_GS_MATCH_RUNNING]) {
+          s_smoke = gm;
+          uint8_t *side[16];
+          for (int t = 1; t <= 2; ++t) {
+            int k = TeSideStarts(t, side, 16);
+            Logf("te: SMOKE -- team %d side: %d TE start(s), first %s", t, k,
+                 k ? NameText(((UObjectMin *)side[0])->Name) : "none");
+          }
+          int h = 0, o = 0;
+          const char *rule = PrepareTeStarts(nullptr, &h, &o);
+          int patched = g_numStartPatches;
+          {
+            static uint8_t *s_dump[1024];
+            int nd = AllPlayerStarts(s_dump, 1024);
+            for (int i = 0; i < nd; ++i) {
+              uint8_t *ps = s_dump[i];
+              if ((ps[OFF_PS_GAME_MODE] != YGMF_ALL && ps[OFF_PS_GAME_MODE] != YGMF_TE) || ps[OFF_PS_ONLY_JETS])
+                continue;
+              float at[3] = {0, 0, 0};
+              ActorLocationRoot(ps, at);
+              Logf("te: SMOKE -- start %s_%d mode %d team %d active %d jets %d in use %p radius %.0f at %.0f %.0f %.0f",
+                   NameText(((UObjectMin *)ps)->Name), ((UObjectMin *)ps)->Name.Number, ps[OFF_PS_GAME_MODE],
+                   ps[OFF_PS_TEAM], ps[OFF_PS_ACTIVE], ps[OFF_PS_ONLY_JETS], *(void **)(ps + OFF_PS_IN_USE),
+                   *(float *)(ps + OFF_PS_BLOCK_RADIUS), at[0], at[1], at[2]);
+            }
+          }
+          // A smoke match never leaves orbit, so ActivateBattlePlayerStarts has
+          // not switched the TE starts on (live matches have them active).
+          {
+            static uint8_t *s_on[1024];
+            int no = AllPlayerStarts(s_on, 1024);
+            for (int i = 0; i < no; ++i)
+              if (s_on[i][OFF_PS_GAME_MODE] == YGMF_TE && !s_on[i][OFF_PS_ONLY_JETS])
+                PatchStart(s_on[i], OFF_PS_ACTIVE, 1);
+          }
+          uint32_t spawnTeam = *(uint32_t *)(gm + OFF_GM_SPAWN_TEAM);
+          for (int t = 1; t <= 2; ++t) {
+            *(uint32_t *)(gm + OFF_GM_SPAWN_TEAM) = (uint32_t)t;
+            int c = 0, u = 0, s = 0;
+            uint8_t *ps = (uint8_t *)TePickStart(gm, nullptr, &c, &u, &s);
+            Logf("te: SMOKE -- own pick for team %d: %s (%d candidates, %d in use, %d ship-blocked; radius %.0f)", t,
+                 ps ? NameText(((UObjectMin *)ps)->Name) : "none", c, u, s,
+                 ps ? *(float *)(ps + OFF_PS_BLOCK_RADIUS) : -1.f);
+          }
+          *(uint32_t *)(gm + OFF_GM_SPAWN_TEAM) = spawnTeam;
+          RestoreStarts();
+          Logf("te: SMOKE -- chooser rule %s: %d hidden, %d usable, %d patches restored", rule, h, o, patched);
+          TeSendTeamInfo(gs, true);
+        }
+      }
       if (gs[OFF_GS_MATCH_RUNNING] && alive[0] > 0 && alive[1] > 0)
         TeStartRound(gm, gs, now);
       break;
+    }
     case TE_ROUND: {
       for (int t = 0; t < 2; ++t)
         g_te.seen[t] |= alive[t] > 0;
@@ -11206,6 +14781,7 @@ static void TeRoundsTick(uint8_t *gm) {
       TeRecordRound(gs, g_te.round, winner);
       if (winner)
         g_te.wins[winner - 1]++;
+      TeRememberWinners(gs, winner);
       gs[OFF_GS_TE_TRANSITION] = 1;
       TeForceNetUpdate(gs);
       g_te.phase = TE_POST;
@@ -11213,14 +14789,14 @@ static void TeRoundsTick(uint8_t *gm) {
       Logf("te: round %d over (%s) -- %s; ships left %d-%d; score %d-%d", g_te.round, why,
            winner ? (winner == 1 ? "team 1 wins it" : "team 2 wins it") : "draw", alive[0], alive[1], g_te.wins[0],
            g_te.wins[1]);
-      TeSendAll(gs, L"ClientPostRoundEnd", TeSeconds(gm, OFF_GM_TE_POST_ROUND, 8), 0);
+      g_te.postPending = true; // sent on the next tick, see TeSendPostRoundEnd
       int champ = g_te.wins[0] >= g_te.rule ? 1 : g_te.wins[1] >= g_te.rule ? 2 : 0;
       if (champ) {
         g_te.phase = TE_DONE;
+        g_te.endPending = true;
         gs[OFF_GS_WINNING_TEAM] = (uint8_t)champ;
-        Logf("te: team %d wins the match %d-%d -- ending it", champ, g_te.wins[0], g_te.wins[1]);
-        void **vt = *(void ***)gm;
-        ((void(__fastcall *)(void *))vt[VT_GM_END_MATCH / 8])(gm);
+        Logf("te: team %d wins the match %d-%d -- ending it after the round result", champ, g_te.wins[0],
+             g_te.wins[1]);
       }
       break;
     }
@@ -11233,22 +14809,41 @@ static void TeRoundsTick(uint8_t *gm) {
         TeSendAll(gs, L"ClientPreRoundStart", TeSeconds(gm, OFF_GM_TE_PRE_ROUND, 10), 0);
       }
       break;
-    case TE_PRE:
-      if (now - g_te.phaseAt >= (DWORD)TeSeconds(gm, OFF_GM_TE_PRE_ROUND, 10) * 1000) {
+    case TE_PRE: {
+      bool allReady = now - g_te.phaseAt >= 2000 && TeAllReady(gs);
+      if (allReady || now - g_te.phaseAt >= (DWORD)TeSeconds(gm, OFF_GM_TE_PRE_ROUND, 10) * 1000) {
+        if (allReady)
+          Logf("te: every human is ready -- round %d starts %u s early", g_te.round + 1,
+               (unsigned)(TeSeconds(gm, OFF_GM_TE_PRE_ROUND, 10) - (now - g_te.phaseAt) / 1000));
         uint8_t *pcs[16];
-        int n = TeHumanPCs(gs, pcs, 16);
+        int n = TeHumanPCs(gs, pcs, 16), atStart = 0;
+        bool swap = TeSidesSwapped();
+        uint8_t *side[2][16];
+        int nSide[2] = {0, 0}, next[2] = {0, 0};
+        if (TeSpawnsEnabled())
+          for (int t = 1; t <= 2; ++t)
+            nSide[t - 1] = TeSideStarts(swap ? 3 - t : t, side[t - 1], 16);
         for (int i = 0; i < n; ++i) {
           __try {
-            ((tPcVoid)(g_base + RVA_REPLACE_SHIP_NEW_ROUND))(pcs[i]);
+            TeApplyKeep(pcs[i]);
+            int team = TePcTeam(pcs[i]);
+            uint8_t *start = team && nSide[team - 1] ? side[team - 1][next[team - 1]++ % nSide[team - 1]] : nullptr;
+            if (start && TeSpawnAt(pcs[i], start))
+              ++atStart;
+            else
+              ((tPcVoid)(g_base + RVA_REPLACE_SHIP_NEW_ROUND))(pcs[i]);
           } __except (EXCEPTION_EXECUTE_HANDLER) {
             Logf("te: EXCEPTION putting %p back in a ship", pcs[i]);
           }
         }
-        Logf("te: %d players put back in a ship for round %d", n, g_te.round + 1);
+        Logf("te: %d players put back in a ship for round %d -- %d at their side's TE starts (sides %s; %d / %d "
+             "starts), %d near their own position", n, g_te.round + 1, atStart, swap ? "swapped" : "as placed",
+             nSide[0], nSide[1], n - atStart);
         g_te.botsOffAt = now + 15000;
         TeStartRound(gm, gs, now);
       }
       break;
+    }
     default:
       break;
     }
@@ -11257,9 +14852,115 @@ static void TeRoundsTick(uint8_t *gm) {
   }
 }
 
+// Fighters only while eliminated. Measured in the first live TE match
+// (2026-10-25): with the jets filter on, the player's capital loadout was
+// refused once ("ActivateLoadout | Loadout [...] is not valid", host 22:58:22)
+// and they flew a respawn jet -- but when the jet was lost, the next respawn
+// was the capital ship again: something on the respawn path clears or bypasses
+// the filter (the client's own respawn steps call ClearLoadoutFilter 0x33CF50).
+// So the filter is checked where the ship is made, AYPlayerController::
+// SpawnPlayer (0x5998A0, one argument): missing, or the active loadout not
+// valid under it (0x33C680), it is applied again, which activates the first
+// fighter (SetLoadoutsFilter). Installed on TE hosts only.
+static tSpawnPlayer g_origTeSpawnPlayer = nullptr;
+static bool HostIsTE() {
+  const wchar_t *cmd = GetCommandLineW();
+  return cmd && wcsstr(cmd, L"-GameMode=TE ") != nullptr;
+}
+static bool TeIsEliminated(void *pc) {
+  for (auto &e : g_te.elim)
+    if (e.pc && e.pc == pc)
+      return true;
+  return false;
+}
+static void __fastcall HookTeSpawnPlayer(void *pc) {
+  __try {
+    if (g_te.gm && g_te.phase == TE_ROUND && TeIsEliminated(pc)) {
+      uint8_t *gs = TeGameState((uint8_t *)g_te.gm);
+      uint8_t *mgr = (uint8_t *)TeLoadoutManager(pc);
+      void *filter = gs ? *(void **)(gs + OFF_GS_TE_FIGHTER_FILTER) : nullptr;
+      if (mgr && filter && IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8)) {
+        void *have = *(void **)(mgr + OFF_LOADOUT_MGR_FILTER);
+        void *active = *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE);
+        bool valid = active && ((tLoadoutGate)(g_base + RVA_LOADOUT_IS_REGISTERED))(mgr, active);
+        if (have != filter || !valid) {
+          if (have == filter)
+            ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, nullptr);
+          ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, filter);
+        }
+        Logf("te: round %d -- respawn of eliminated %p: filter %s, %s loadout %p -> %s %p", g_te.round, pc,
+             have == filter ? "still on" : "WAS CLEARED", valid ? "valid" : "invalid", active,
+             have != filter || !valid ? "re-filtered, now" : "kept", *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE));
+      }
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("te: EXCEPTION checking a respawn");
+  }
+  g_origTeSpawnPlayer(pc);
+}
+
+// Startup calls this on TE hosts with TE rounds on.
+static void InstallTeHooks() {
+  InstallSwitchedHook("te fighters while eliminated (AYPlayerController::SpawnPlayer)", RVA_SPAWN_PLAYER,
+                      (void *)&HookTeSpawnPlayer, (void **)&g_origTeSpawnPlayer);
+  InstallSwitchedHook("te ready-up (ServerReadyUpPlayerForNextWave exec)", RVA_EXEC_SERVER_READY_NEXT_WAVE,
+                      (void *)&HookExecReadyNextWave, (void **)&g_origExecReadyNextWave);
+  InstallSwitchedHook("te un-ready (ServerUnReadyPlayerForNextWave exec)", RVA_EXEC_SERVER_UNREADY_NEXT_WAVE,
+                      (void *)&HookExecUnReadyNextWave, (void **)&g_origExecUnReadyNextWave);
+  Logf("te: winners keep their ship %s; team HUD %s", TeWinnerLockOn() ? "ON" : "OFF (dn_host_no_te_winner_lock.txt)",
+       TeHudOn() ? "ON" : "OFF (dn_host_no_te_hud.txt)");
+}
+
+// The Ceres section is above Startup; this half needs the ship list and RemoveFeat.
+static void CeresOnShipKilled(void *victimPawn) {
+  if (!g_origExecAddFeat || !victimPawn)
+    return;
+  uint64_t feats[8];
+  int team = 0, nf = 0;
+  DWORD now = GetTickCount();
+  AcquireSRWLockExclusive(&g_ceresLock);
+  for (int t = 0; t < 2; ++t)
+    for (auto &b : g_ceresBuffs[t])
+      if (b.collector == victimPawn) {
+        if (b.feat && now - b.at <= CERES_BUFF_MS && nf < 8) {
+          feats[nf++] = b.feat;
+          team = t + 1;
+        }
+        b = CeresBuff{};
+      }
+  ReleaseSRWLockExclusive(&g_ceresLock);
+  if (!nf)
+    return;
+  uint8_t *base = (uint8_t *)g_base;
+  void **arr = *(void ***)(base + RVA_SHIP_LIST);
+  int n = *(int32_t *)(base + RVA_SHIP_LIST + 8);
+  if (n <= 0 || n > 512 || !IsReadable(arr, (size_t)n * 8))
+    return;
+  static int offFeats = -2;
+  for (int f = 0; f < nf; ++f) {
+    int removed = 0;
+    for (int i = 0; i < n; ++i) {
+      uint8_t *ship = (uint8_t *)arr[i];
+      if (!ship || ShipTeam(ship) != team)
+        continue;
+      if (offFeats == -2)
+        offFeats = PropOffset((UObjectMin *)ship, "m_featsComponent");
+      if (offFeats < 0)
+        return;
+      void *comp = *(void **)(ship + offFeats);
+      if (!comp)
+        continue;
+      ((tRemoveFeat)(g_base + RVA_FEATS_REMOVE_FEAT))(comp, feats[f]);
+      ++removed;
+    }
+    Logf("ceres: collector %p destroyed -- %s removed from %d ship(s) of team %d", victimPawn,
+         NameText(*(FNameMin *)&feats[f]), removed, team);
+  }
+}
+
 // The winner by rounds won (EndMatch and the match timer recompute it from kills).
 static void TeFixLeader(uint8_t *gm) {
-  if (!TeRoundsOn() || g_te.gm != gm || (!g_te.wins[0] && !g_te.wins[1]))
+  if (g_te.gm != gm || (!g_te.wins[0] && !g_te.wins[1]))
     return;
   uint8_t *gs = TeGameState(gm);
   if (!gs)
@@ -11269,6 +14970,424 @@ static void TeFixLeader(uint8_t *gm) {
   if (gs[OFF_GS_WINNING_TEAM] != byKills)
     Logf("te: leader by rounds %d (%d-%d), was %d by kills", gs[OFF_GS_WINNING_TEAM], g_te.wins[0], g_te.wins[1],
          byKills);
+}
+
+// ---------------------------------------------------------------------------
+// Escalation: a custom Team Deathmatch (operator 2026-11-04: "a team death
+// match were u start as fighters and can upgrade to other ship types if u have
+// set amount of points"). NOT an original mode -- the rules are ours; the
+// mechanics are the game's own. Hosted as ?game=TDM with -GameMode=Escalation
+// (mmogbrain DN_ESCALATION_QUEUE names the client queue that runs it, e.g.
+// BC = Proving Grounds), so the clients and the scoring table see a TDM.
+//
+// The ladder, by the player's match score (PRI m_score +0x7FC; a TDM kill is
+// 35-95, an assist 35), counted from a base that a lost ship moves:
+//     0  fighters only (the respawn jets)
+//    50  light ships
+//   150  medium ships
+//   300  heavy ships
+//   500  the dreadnoughts (all three sizes; their own level and 500 are ours,
+//        operator 2026-11-04)
+// A destroyed ship drops the player two levels below that ship's (operator
+// 2026-11-04: "go 2 ship class lower ... from a dreadnought to a destroyer"):
+// dreadnought -> medium, heavy -> light, medium/light -> fighter. The points
+// then count on from that level's threshold. It replaced "a destroyed ship
+// puts you back in a fighter" (same day). A destroyed fighter keeps the points
+// (our rule).
+// A player whose fleet has nothing at their level may fly their smallest ships
+// once out of the fighter (our rule: a fleet of five heavies would otherwise
+// stay a fighter until 300).
+//
+// The game's parts, verified in the exe (2026-11-04):
+//   - Fighters: the jets filter /Game/Generic/Loadouts/Filter/
+//     VH_LoadoutFilter_Jets_DA (TE's and Havoc's respawn filter). TDM's game
+//     state has none, so it is loaded here (StaticLoadObject 0xD78110). Its
+//     loadouts are per manager: LoadLoadoutFilterLoadouts 0x34F4F0(mgr,
+//     filter) rebuilds filter +0x40 from m_specialLoadouts (+0x60) as objects
+//     outered to that manager, which SetLoadoutsFilter 0x35B090 then adds
+//     (type 4) and activates.
+//   - Ship sizes: UYLoadoutManager's validity gate 0x33C680 checks the
+//     loadout's EYShipClass (+0xD8) against the filter's per-class bytes
+//     (+0x29 dreadnought, +0x2D assault, +0x31 scout, +0x35 sniper, +0x39
+//     support, each followed by light/medium/heavy). After the fighter the
+//     filter is cleared and the hook on that gate refuses ships above the
+//     player's level, which keeps a pick from the ship screen to what is
+//     unlocked (the client draws every fleet ship; a refused pick keeps the
+//     ship the player had).
+//   - Out of the fighter: ReplaceShipWithActiveLoadoutForNewRound 0x590B80 (as
+//     TE's rounds and Havoc's wave ends) swaps a living jet for the ship.
+//     Higher levels take effect at the next respawn.
+// Bots fly their usual ships. NOT verified live: all of it.
+#define ESC_STATIC_LOAD_OBJECT 0xD78110
+#define RVA_LOAD_FILTER_LOADOUTS 0x34F4F0
+#define OFF_LOADOUT_MGR_ENTRIES 0x108 // {TArray loadouts, ..., uint8 type +0x28}, 0x30 each
+#define OFF_LOADOUT_CLASS 0xD8
+#define OFF_FILTER_LOADOUTS 0x40
+typedef void(__fastcall *tLoadFilterLoadouts)(void *mgr, void *filter);
+#define ESC_TOP_LEVEL 4
+#define ESC_DEATH_DROP 2
+static const int kEscLevelScore[ESC_TOP_LEVEL + 1] = {0, 50, 150, 300, 500};
+struct EscPlayer {
+  void *pc, *mgr;
+  int level; // by score since base, 0-ESC_TOP_LEVEL
+  int cap;   // the biggest ship class level allowed, 0 = fighters
+  int base;  // the score the ladder counts from (moved by a lost ship)
+  bool seen;
+};
+static EscPlayer g_esc[16];
+static tSpawnPlayer g_origEscSpawnPlayer = nullptr;
+static void *g_escJets = nullptr;
+
+static bool HostIsEscalation() {
+  static int s_is = -1;
+  if (s_is < 0) {
+    const wchar_t *cmd = GetCommandLineW();
+    s_is = cmd && wcsstr(cmd, L"-GameMode=Escalation ") ? 1 : 0;
+  }
+  return s_is == 1;
+}
+// The level an EYShipClass needs: light 1 (1-5), medium 2, heavy 3; the
+// dreadnoughts (1, 6, 7) all 4.
+static int EscClassLevel(int cls) {
+  if (cls == 1 || cls == 6 || cls == 7)
+    return 4;
+  if (cls >= 1 && cls <= 5)
+    return 1;
+  return cls % 2 == 0 ? 2 : 3; // 8/10/12/14 medium, 9/11/13/15 heavy
+}
+static const char *EscLevelName(int level) {
+  static const char *const k[] = {"fighters", "light ships", "medium ships", "heavy ships", "dreadnoughts"};
+  return level >= 0 && level <= ESC_TOP_LEVEL ? k[level] : "?";
+}
+static EscPlayer *EscByMgr(void *mgr) {
+  for (EscPlayer &e : g_esc)
+    if (e.pc && e.mgr == mgr)
+      return &e;
+  return nullptr;
+}
+static EscPlayer *EscFor(void *pc) {
+  for (EscPlayer &e : g_esc)
+    if (e.pc == pc)
+      return &e;
+  void *mgr = HavocLoadoutManager(pc);
+  if (!mgr)
+    return nullptr;
+  for (EscPlayer &e : g_esc)
+    if (!e.pc) {
+      e = EscPlayer{pc, mgr, 0, 0, 0, true};
+      Logf("escalation: %p joins as a fighter (loadout manager %p)", pc, mgr);
+      return &e;
+    }
+  return nullptr;
+}
+
+// The jets filter, loaded once (game thread: the timer and SpawnPlayer).
+static void *EscJetsFilter() {
+  static bool s_tried = false;
+  if (g_escJets || s_tried)
+    return g_escJets;
+  s_tried = true;
+  UObjectMin *uclass = ResolveUClassClass();
+  FUObjectArrayMin *arr = GObjects();
+  UObjectMin *filterClass = nullptr;
+  if (uclass && IsReadable(arr, sizeof(*arr)))
+    for (int32_t i = 0; i < arr->NumElements && !filterClass; ++i) {
+      __try {
+        UObjectMin *o = arr->Objects[i].Object;
+        if (o && o->Class == uclass) {
+          const char *n = NameText(o->Name);
+          if (n && !strcmp(n, "YLoadoutFilter"))
+            filterClass = o;
+        }
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
+    }
+  if (filterClass) {
+    __try {
+      g_escJets = ((tStaticLoadClass)(g_base + ESC_STATIC_LOAD_OBJECT))(
+          filterClass, nullptr, L"/Game/Generic/Loadouts/Filter/VH_LoadoutFilter_Jets_DA.VH_LoadoutFilter_Jets_DA",
+          nullptr, 0, nullptr, false);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      g_escJets = nullptr;
+    }
+    if (g_escJets)
+      PinToRootSet((UObjectMin *)g_escJets);
+  }
+  Logf("escalation: jets filter %p (class YLoadoutFilter %p)%s", g_escJets, filterClass,
+       g_escJets ? "" : " -- NOT LOADED, players keep their ships");
+  return g_escJets;
+}
+
+// The gate: the game's answer, then nothing above the player's level.
+static bool __fastcall HookEscGate(void *mgr, void *loadout) {
+  bool ok = g_origLoadoutGate(mgr, loadout);
+  if (!ok || !loadout)
+    return ok;
+  EscPlayer *e = EscByMgr(mgr);
+  if (!e || e->cap == 0)
+    return ok; // a fighter: the jets filter decides
+  int cls = ((uint8_t *)loadout)[OFF_LOADOUT_CLASS];
+  return cls < 1 || cls > 15 || EscClassLevel(cls) <= e->cap;
+}
+
+// Calls fn on every loadout the player brought (manager entries of type 2).
+template <typename F> static void EscForEachShip(uint8_t *mgr, F fn) {
+  if (!IsReadable(mgr + OFF_LOADOUT_MGR_ENTRIES, 12))
+    return;
+  uint8_t *entries = *(uint8_t **)(mgr + OFF_LOADOUT_MGR_ENTRIES);
+  int n = *(int32_t *)(mgr + OFF_LOADOUT_MGR_ENTRIES + 8);
+  if (n <= 0 || n > 64 || !IsReadable(entries, (size_t)n * 0x30))
+    return;
+  for (int i = 0; i < n; ++i) {
+    uint8_t *en = entries + i * 0x30;
+    void **los = *(void ***)en;
+    int cnt = *(int32_t *)(en + 8);
+    if (en[0x28] != 2 || cnt <= 0 || cnt > 64 || !IsReadable(los, (size_t)cnt * 8))
+      continue;
+    for (int k = 0; k < cnt; ++k)
+      if (los[k] && IsReadable((uint8_t *)los[k] + OFF_LOADOUT_CLASS, 1)) {
+        int cls = ((uint8_t *)los[k])[OFF_LOADOUT_CLASS];
+        if (cls >= 1 && cls <= 15)
+          fn(los[k], cls);
+      }
+  }
+}
+
+static void EscSetLevel(EscPlayer *e, int level) {
+  e->level = level;
+  int smallest = ESC_TOP_LEVEL + 1;
+  EscForEachShip((uint8_t *)e->mgr, [&](void *, int cls) {
+    if (EscClassLevel(cls) < smallest)
+      smallest = EscClassLevel(cls);
+  });
+  e->cap = level == 0 ? 0 : (smallest <= ESC_TOP_LEVEL && smallest > level ? smallest : level);
+}
+
+// A fighter: the jets filter on, its loadouts made for this manager.
+static void EscApplyJets(void *pc, EscPlayer *e) {
+  uint8_t *mgr = (uint8_t *)e->mgr;
+  uint8_t *jets = (uint8_t *)EscJetsFilter();
+  if (!jets || !IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8))
+    return;
+  void *have = *(void **)(mgr + OFF_LOADOUT_MGR_FILTER);
+  void *active = *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE);
+  bool valid = active && ((tLoadoutGate)(g_base + RVA_LOADOUT_IS_REGISTERED))(mgr, active);
+  if (have == jets && valid)
+    return;
+  if (have == jets)
+    ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, nullptr);
+  int made = IsReadable(jets + OFF_FILTER_LOADOUTS, 12) ? *(int32_t *)(jets + OFF_FILTER_LOADOUTS + 8) : 0;
+  UObjectMin *first = made > 0 ? **(UObjectMin ***)(jets + OFF_FILTER_LOADOUTS) : nullptr;
+  if (!first || !IsReadable(first, sizeof(*first)) || first->Outer != (UObjectMin *)mgr)
+    ((tLoadFilterLoadouts)(g_base + RVA_LOAD_FILTER_LOADOUTS))(mgr, jets);
+  ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, jets);
+  void *now = *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE);
+  Logf("escalation: %p a fighter -- filter %s, %d jet loadout(s), active %p -> %p %s", pc,
+       have == jets ? "re-applied" : "applied", IsReadable(jets + OFF_FILTER_LOADOUTS, 12) ?
+       *(int32_t *)(jets + OFF_FILTER_LOADOUTS + 8) : -1, active, now,
+       now && IsReadable(now, sizeof(UObjectMin)) ? NameText(((UObjectMin *)now)->Name) : "none");
+}
+
+// Past the fighter: no filter, and an active ship the player may fly -- the
+// biggest one allowed when the current one is not.
+static void EscApplyShips(void *pc, EscPlayer *e) {
+  uint8_t *mgr = (uint8_t *)e->mgr;
+  if (!IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8))
+    return;
+  void *had = *(void **)(mgr + OFF_LOADOUT_MGR_FILTER);
+  if (had)
+    ((tSetLoadoutsFilter)(g_base + RVA_SET_LOADOUTS_FILTER))(mgr, nullptr);
+  void *active = *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE);
+  tLoadoutGate gate = (tLoadoutGate)(g_base + RVA_LOADOUT_IS_REGISTERED);
+  if (active && gate(mgr, active)) {
+    if (had)
+      Logf("escalation: %p filter cleared, keeps ship %p (class %u)", pc, active,
+           ((uint8_t *)active)[OFF_LOADOUT_CLASS]);
+    return;
+  }
+  void *best = nullptr;
+  int bestLevel = 0;
+  EscForEachShip(mgr, [&](void *lo, int cls) {
+    if (EscClassLevel(cls) > bestLevel && gate(mgr, lo)) {
+      best = lo;
+      bestLevel = EscClassLevel(cls);
+    }
+  });
+  if (best)
+    ((tActivateLoadout)(g_base + RVA_ACTIVATE_LOADOUT))(mgr, best, 1);
+  void *now = *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE);
+  Logf("escalation: %p level %d (%s, cap %d): ship %p -> %p (%s, class %u)%s", pc, e->level,
+       EscLevelName(e->level), e->cap, active, now,
+       now && IsReadable(now, sizeof(UObjectMin)) ? NameText(((UObjectMin *)now)->Name) : "none",
+       now && IsReadable((uint8_t *)now + OFF_LOADOUT_CLASS, 1) ? ((uint8_t *)now)[OFF_LOADOUT_CLASS] : 0,
+       best ? "" : " -- NO SHIP IN THE FLEET FITS");
+}
+
+static bool EscIsHuman(void *pc) {
+  uint8_t *p = (uint8_t *)pc;
+  return IsReadable(p, OFF_PC_NETCONNECTION + 8) && ClassChainContains((UObjectMin *)p, "PlayerController") &&
+         *(void **)(p + OFF_PC_NETCONNECTION);
+}
+
+static void __fastcall HookEscSpawnPlayer(void *pc) {
+  __try {
+    if (EscPlayer *e = EscIsHuman(pc) ? EscFor(pc) : nullptr) {
+      if (e->level == 0)
+        EscApplyJets(pc, e);
+      else
+        EscApplyShips(pc, e);
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("escalation: EXCEPTION before the spawn of %p", pc);
+  }
+  g_origEscSpawnPlayer(pc);
+}
+
+// AYGameMode::SpawnDefaultPawn (0x382530-0x382603: gm, pc, loadout, location,
+// rotation; returns the pawn) -- EVERY spawn: both callers (0x3827D0,
+// 0x382870) pass the loadout they looked up. The first spawn from orbit does
+// not go through SpawnPlayer (live 2026-11-04 17:28:59: "Spawning a pawn for
+// player", no SpawnPlayer). The player's level decides the active loadout,
+// and that is what spawns. Should a jet fail to spawn (its ship class not
+// loaded yet: "Could not find valid ship class", null pawn), the ship the
+// game chose spawns instead.
+#define RVA_GM_SPAWN_DEFAULT_PAWN 0x382530
+typedef void *(__fastcall *tSpawnDefaultPawn)(void *gm, void *pc, void *loadout, void *loc, void *rot);
+static tSpawnDefaultPawn g_origEscSpawnDefaultPawn = nullptr;
+static void *__fastcall HookEscSpawnDefaultPawn(void *gm, void *pc, void *loadout, void *loc, void *rot) {
+  void *use = loadout;
+  __try {
+    if (EscPlayer *e = EscIsHuman(pc) ? EscFor(pc) : nullptr) {
+      if (e->level == 0)
+        EscApplyJets(pc, e);
+      else
+        EscApplyShips(pc, e);
+      uint8_t *mgr = (uint8_t *)e->mgr;
+      void *active = IsReadable(mgr + OFF_LOADOUT_MGR_ACTIVE, 8) ? *(void **)(mgr + OFF_LOADOUT_MGR_ACTIVE) : nullptr;
+      if (active)
+        use = active;
+      Logf("escalation: %p spawns at level %d -- game chose %p (class %u), spawning %p (%s, class %u)", pc, e->level,
+           loadout, loadout && IsReadable((uint8_t *)loadout + OFF_LOADOUT_CLASS, 1) ? ((uint8_t *)loadout)[OFF_LOADOUT_CLASS] : 0,
+           use, use && IsReadable(use, sizeof(UObjectMin)) ? NameText(((UObjectMin *)use)->Name) : "?",
+           use && IsReadable((uint8_t *)use + OFF_LOADOUT_CLASS, 1) ? ((uint8_t *)use)[OFF_LOADOUT_CLASS] : 0);
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("escalation: EXCEPTION choosing the spawn of %p", pc);
+    use = loadout;
+  }
+  void *pawn = g_origEscSpawnDefaultPawn(gm, pc, use, loc, rot);
+  if (!pawn && use != loadout) {
+    Logf("escalation: %p -- loadout %p did not spawn, falling back to %p", pc, use, loadout);
+    pawn = g_origEscSpawnDefaultPawn(gm, pc, loadout, loc, rot);
+  }
+  return pawn;
+}
+
+static void InstallEscalationHooks() {
+  InstallSwitchedHook("escalation fighters (AYPlayerController::SpawnPlayer)", RVA_SPAWN_PLAYER,
+                      (void *)&HookEscSpawnPlayer, (void **)&g_origEscSpawnPlayer);
+  InstallSwitchedHook("escalation spawns (AYGameMode::SpawnDefaultPawn)", RVA_GM_SPAWN_DEFAULT_PAWN,
+                      (void *)&HookEscSpawnDefaultPawn, (void **)&g_origEscSpawnDefaultPawn);
+  InstallSwitchedHook("escalation ship levels (UYLoadoutManager loadout validity)", RVA_LOADOUT_IS_REGISTERED,
+                      (void *)&HookEscGate, (void **)&g_origLoadoutGate);
+  Logf("escalation: ON -- fighters, then light %d / medium %d / heavy %d / dreadnought %d points, a lost ship "
+       "drops %d levels", kEscLevelScore[1], kEscLevelScore[2], kEscLevelScore[3], kEscLevelScore[4], ESC_DEATH_DROP);
+}
+
+// A ship (EYShipClass 1-15, not a respawn jet) destroyed: ESC_DEATH_DROP levels
+// below that ship's (no higher than the player's own level: a fleet's smallest
+// ships may be above it), and the points count on from that level's threshold.
+// Called from the TDM kill hook (0x375F30) before the original runs, while the
+// pawn is whole.
+static void EscOnShipKilled(void *victimCtrl, void *victimPawn) {
+  if (!HostIsEscalation() || !victimCtrl || !victimPawn)
+    return;
+  EscPlayer *e = nullptr;
+  for (EscPlayer &x : g_esc)
+    if (x.pc && x.pc == victimCtrl)
+      e = &x;
+  uint8_t *pawn = (uint8_t *)victimPawn;
+  if (!e || !IsReadable(pawn + OFF_PAWN_SHIP_CLASS, 1))
+    return;
+  int cls = pawn[OFF_PAWN_SHIP_CLASS];
+  uint8_t *pri = IsReadable((uint8_t *)victimCtrl + OFF_PC_PLAYER_STATE, 8)
+                     ? *(uint8_t **)((uint8_t *)victimCtrl + OFF_PC_PLAYER_STATE) : nullptr;
+  int score = pri && IsReadable(pri + OFF_PRI_SCORE, 4) ? *(int32_t *)(pri + OFF_PRI_SCORE) : e->base;
+  if (cls < 1 || cls > 15) {
+    Logf("escalation: %p lost a fighter (class %d) at score %d -- keeps level %d", victimCtrl, cls, score - e->base,
+         e->level);
+    return;
+  }
+  int from = EscClassLevel(cls) < e->level ? EscClassLevel(cls) : e->level;
+  int to = from > ESC_DEATH_DROP ? from - ESC_DEATH_DROP : 0;
+  e->base = score - kEscLevelScore[to];
+  Logf("escalation: %p lost its ship (class %d, level %d) at level %d -> level %d (%s), points count from %d",
+       victimCtrl, cls, EscClassLevel(cls), e->level, to, EscLevelName(to), score - kEscLevelScore[to]);
+  EscSetLevel(e, to); // the next spawn applies it: the jets filter at 0, else the biggest ship allowed
+}
+
+// On the game-mode timer: score -> level; a fighter reaching 50 gets a ship.
+// A fighter's filter goes on as soon as the player is seen, so the jets'
+// assets load before the first spawn (17:28:36 seen, 17:28:59 spawned live).
+static void EscalationTick(uint8_t *gm) {
+  if (!HostIsEscalation())
+    return;
+  __try {
+    EscJetsFilter();
+    uint8_t *gs = IsReadable(gm + OFF_GM_GAMESTATE, 8) ? *(uint8_t **)(gm + OFF_GM_GAMESTATE) : nullptr;
+    if (!gs || !IsReadable(gs + OFF_GS_PLAYER_ARRAY, 16))
+      return;
+    uint8_t **arr = *(uint8_t ***)(gs + OFF_GS_PLAYER_ARRAY);
+    int count = *(int32_t *)(gs + OFF_GS_PLAYER_ARRAY + 8);
+    if (count <= 0 || count > 256 || !IsReadable(arr, (size_t)count * 8))
+      return;
+    for (EscPlayer &e : g_esc)
+      e.seen = false;
+    for (int i = 0; i < count; ++i) {
+      uint8_t *pri = arr[i];
+      if (!IsReadable(pri, OFF_PRI_SCORE + 4))
+        continue;
+      uint8_t *pc = *(uint8_t **)(pri + OFF_ACTOR_OWNER);
+      if (!IsReadable(pc, OFF_PC_NETCONNECTION + 8) || !ClassChainContains((UObjectMin *)pc, "PlayerController") ||
+          !*(void **)(pc + OFF_PC_NETCONNECTION))
+        continue;
+      EscPlayer *e = EscFor(pc);
+      if (!e)
+        continue;
+      e->seen = true;
+      // Only when the filter is off (the spawn hooks also re-check the
+      // active loadout): a filter whose jets could not be made would be
+      // re-applied every second.
+      if (e->level == 0 && IsReadable((uint8_t *)e->mgr + OFF_LOADOUT_MGR_FILTER, 8) &&
+          *(void **)((uint8_t *)e->mgr + OFF_LOADOUT_MGR_FILTER) != g_escJets)
+        EscApplyJets(pc, e);
+      int score = *(int32_t *)(pri + OFF_PRI_SCORE) - e->base;
+      int level = 0;
+      while (level < ESC_TOP_LEVEL && score >= kEscLevelScore[level + 1])
+        ++level;
+      if (level <= e->level)
+        continue;
+      int was = e->level;
+      EscSetLevel(e, level);
+      Logf("escalation: %p score %d -> level %d, %s unlocked (cap %d)", pc, score, level, EscLevelName(level), e->cap);
+      if (was != 0)
+        continue;
+      // Out of the fighter now, if one is flying.
+      EscApplyShips(pc, e);
+      uint8_t *pawn = IsReadable(pc + OFF_CONTROLLER_PAWN, 8) ? *(uint8_t **)(pc + OFF_CONTROLLER_PAWN) : nullptr;
+      if (pawn && IsReadable(pawn + OFF_PAWN_STATE, 1) && pawn[OFF_PAWN_STATE] != 2 && pawn[OFF_PAWN_STATE] != 3 &&
+          pawn[OFF_PAWN_SHIP_CLASS] > 15) {
+        ((tPcVoid)(g_base + RVA_REPLACE_SHIP_NEW_ROUND))(pc);
+        void *now = IsReadable(pc + OFF_CONTROLLER_PAWN, 8) ? *(void **)(pc + OFF_CONTROLLER_PAWN) : nullptr;
+        Logf("escalation: %p fighter %p replaced -> %p %s", pc, pawn, now, now ? ClassNameOf(now) : "none");
+      }
+    }
+    for (EscPlayer &e : g_esc)
+      if (e.pc && !e.seen)
+        e = EscPlayer{};
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Logf("escalation: EXCEPTION on the timer");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -11433,10 +15552,10 @@ static void HavocLogRules(uint8_t *gm, uint8_t *gs) {
                                     "m_killFighterJetsOnWaveEnd", "m_refillPlayerTeamRespawnsAfterWave",
                                     "m_respawnsToRefill", "m_forceRespawnInWave", "m_respawningWaveTime",
                                     "m_respawningWaveGracePeriodTime", "m_canPlayersRespawnAsCapitalShipsAfterWave",
-                                    "m_maxPlayersPerTeam"};
+                                    "m_maxPlayersPerTeam", "m_maxPlayerTeamRespawns"};
   static const char *const kGs[] = {"m_maxNumberOfWaves", "m_maxWaveEnemies", "m_waveRespawningTime",
                                     "m_allowCancelWaveSpawning", "m_useWaveSpawning", "m_endOfMatchDuration",
-                                    "m_maxModifiers", "m_pveDifficulty"};
+                                    "m_maxModifiers", "m_pveDifficulty", "m_playerTeamRespawnsLeft"};
   for (int pass = 0; pass < 2; ++pass) {
     uint8_t *o = pass ? gs : gm;
     const char *const *names = pass ? kGs : kGm;
@@ -11468,8 +15587,7 @@ static void EscortDirectorTick(uint8_t *gm) {
   static bool s_started = false, s_spawned = false;
   if (s_for != gm) {
     s_for = gm;
-    s_on = ClassChainContains((UObjectMin *)gm, "YGameMode_Escort") &&
-           !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt");
+    s_on = ClassChainContains((UObjectMin *)gm, "YGameMode_Escort");
     s_secs = 0, s_mgrOff = 0, s_started = false, s_spawned = false;
     if (s_on)
       Logf("escort: director on for %p (%s)", gm, ClassNameOf((UObjectMin *)gm));
@@ -11597,8 +15715,7 @@ static void HavocDirectorTick(uint8_t *gm) {
   if (s_for != gm) {
     s_for = gm;
     s_on = (ClassChainContains((UObjectMin *)gm, "YGameMode_Havoc") ||
-            ClassChainContains((UObjectMin *)gm, "YGameMode_Horde")) &&
-           !SwitchOn("DN_HOST_NO_HAVOC_DIRECTOR", "dn_host_no_havoc_director.txt");
+            ClassChainContains((UObjectMin *)gm, "YGameMode_Horde"));
     s_phase = -1, s_wave = 0, s_secs = 0, s_waitStart = 0, s_peakAlive = 0;
     if (s_on && !ClassChainContains((UObjectMin *)gm, "YGameMode_Havoc"))
       Logf("havoc: director on for %p (PvE horde %s)", gm, ClassNameOf((UObjectMin *)gm));
@@ -11813,7 +15930,7 @@ static void HavocDirectorTick(uint8_t *gm) {
         uint8_t *e = arr + i * NPC_SPAWN_SIZE;
         void *cls = *(void **)(e + OFF_NPCSPAWN_PAWN_CLASS);
         o += snprintf(b + o, sizeof b - o, " [%d type %d t %.1f cls %s inst %u pawnidx %d]", i,
-                      *(int32_t *)(e + OFF_NPCSPAWN_TYPE), *(float *)(e + OFF_NPCSPAWN_TIME),
+                      *(int32_t *)(e + OFF_NPCSPAWN_MAX_TIER), *(float *)(e + OFF_NPCSPAWN_TIME),
                       cls ? ClassNameOf((UObjectMin *)cls) : "null", e[OFF_NPCSPAWN_INSTANCED], *(int32_t *)(e + OFF_NPCSPAWN_PAWN));
         if (o >= (int)sizeof b - 90)
           break;
@@ -14979,7 +19096,7 @@ static void SwapNpcController(uint8_t *gm, void *pawn, const wchar_t *path, cons
     if (oldNpc) {
       memcpy(c + OFF_NPC_SPAWN_ACTOR, o + OFF_NPC_SPAWN_ACTOR, 8); // TWeakObjectPtr {index, serial}
       *(int32_t *)(c + OFF_NPC_SCENE_INDEX) = *(int32_t *)(o + OFF_NPC_SCENE_INDEX);
-      *(int32_t *)(c + OFF_NPC_SCENE_TYPE) = *(int32_t *)(o + OFF_NPC_SCENE_TYPE);
+      *(int32_t *)(c + OFF_NPC_MAX_TIER) = *(int32_t *)(o + OFF_NPC_MAX_TIER);
     }
     c[OFF_NPC_BEHAVIOUR_STATE] = YCSB_NONE;
     c[OFF_NPC_RUN_BEHAVIOUR_TREE] = 1;
@@ -16017,7 +20134,7 @@ static void NoStartTick(uint8_t *gm) {
 #define OFF_PLAYER_START_TEAM 0x3F0
 tChoosePlayerStart g_origChoosePlayerStart = nullptr;
 static void *__fastcall HookChoosePlayerStart(void *gm, void *ctrl) {
-  void *r = g_origChoosePlayerStart(gm, ctrl);
+  void *r = ChooseStartByMode(gm, ctrl); // Conquest / TE start rules, else the game's own choice
   if (r || !ctrl)
     return r;
   __try {
@@ -20241,4 +24358,66 @@ static void CommandsTick(uint8_t *gm) {
     }
   }
   ZoneEnd();
+}
+
+// ---------------------------------------------------------------------------
+// Slots of players who left (2026-11-09)
+//
+// Every per-player table in this file is keyed by a controller or player-state
+// POINTER, and was cleared only when the player's match result was taken (the
+// Take* functions at the end of the match). A player who left mid-match kept
+// his slots, and the engine reuses freed actor memory: a controller or player
+// state created later at the same address would have inherited them -- the
+// leaver's scoring event counts and kills (XP, ribbons and contract kills paid
+// to the wrong player), his seconds per class and fair-play figures, a
+// controller marked "named" and team-synced although the new player was
+// neither, and in Havoc the leaver's bought boosts. Not observed in a log;
+// found by reading. So once a second (PlayersTick) every slot whose owner is
+// no longer in the GameState's PlayerArray is cleared, and the clearing is
+// logged. The result-time Take* calls are unaffected: a player at his end of
+// match is still in the array.
+static void PruneDeparted(uint8_t **arr, int count) {
+  auto present = [&](void *obj, bool asController) {
+    for (int i = 0; i < count; ++i) {
+      uint8_t *pri = arr[i];
+      if (!IsReadable(pri, OFF_ACTOR_OWNER + 8))
+        continue;
+      if (asController ? *(void **)(pri + OFF_ACTOR_OWNER) == obj : (void *)pri == obj)
+        return true;
+    }
+    return false;
+  };
+  for (auto &p : g_seen)
+    if (p.pc && !present(p.pc, true)) {
+      Logf("left: controller %p is no longer in the match -- its name/team slot cleared", p.pc);
+      p = PlayerSeen{};
+    }
+  for (auto &c : g_controllerPIDs)
+    if (c.pc && !present(c.pc, true))
+      c = ControllerPID{};
+  for (auto &p : g_hvcPlayers)
+    if (p.pc && !present(p.pc, true))
+      memset(&p, 0, sizeof p);
+  AcquireSRWLockExclusive(&g_checksLock);
+  for (auto &h : g_humanChecks)
+    if (h.pc && !present(h.pc, true))
+      h = HumanCheck{};
+  ReleaseSRWLockExclusive(&g_checksLock);
+  AcquireSRWLockExclusive(&g_eventTotalsLock);
+  for (auto &t : g_eventTotals)
+    if (t.pri && !present(t.pri, false)) {
+      Logf("left: player state %p is no longer in the match -- %d scoring event(s) dropped", t.pri, t.events);
+      t = EventTotals{};
+    }
+  ReleaseSRWLockExclusive(&g_eventTotalsLock);
+  AcquireSRWLockExclusive(&g_killLogLock);
+  for (auto &k : g_killLogs)
+    if (k.pri && !present(k.pri, false))
+      k = KillLog{};
+  ReleaseSRWLockExclusive(&g_killLogLock);
+  AcquireSRWLockExclusive(&g_classTimeLock);
+  for (auto &c : g_classTimes)
+    if (c.pri && !present(c.pri, false))
+      c = ClassTime{};
+  ReleaseSRWLockExclusive(&g_classTimeLock);
 }

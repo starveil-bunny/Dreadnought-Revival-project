@@ -420,8 +420,9 @@ var migrations = []string{
 	)`,
 	// Daily contracts (daily_contracts.go). One row per contract ever
 	// assigned; entry_id is the client's "eid" (YA_ContractReplace/Remove
-	// name an assignment by it). state: active, completed (reward paid,
-	// waiting for the player to acknowledge it), acknowledged, replaced
+	// name an assignment by it). state: active, completed (waiting for the
+	// player to claim it; paid on the claim since 2026-11-01), acknowledged
+	// (claimed), replaced
 	// (rerolled), removed. Times are Unix seconds.
 	`CREATE TABLE IF NOT EXISTS player_daily_contracts (
 		entry_id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -509,6 +510,263 @@ var migrations = []string{
 		created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_player_saved_loadouts_user ON player_saved_loadouts(user_id)`,
+	// Daily contracts pay when the player claims them in the contracts menu
+	// (daily_contracts.go, 2026-11-01), no longer at the match that completes
+	// them. paid marks a contract whose credits went out; every contract
+	// completed before the change was paid with its match, so it must not
+	// pay again when claimed.
+	`ALTER TABLE player_daily_contracts ADD COLUMN paid INTEGER NOT NULL DEFAULT 0`,
+	`UPDATE player_daily_contracts SET paid=1 WHERE completed_at>0`,
+	// The GP a claim paid on top of the credits (contract_gp_reward,
+	// economy_settings.go, 2026-11-07); 0 for every claim before it.
+	`ALTER TABLE player_daily_contracts ADD COLUMN gp_paid INTEGER NOT NULL DEFAULT 0`,
+	// An admin's review of a fair-play check result (fair_play_admin.go):
+	// false_positive, watch or confirmed, with a note. A note only.
+	`CREATE TABLE IF NOT EXISTS fair_play_reviews (
+		match_id   TEXT NOT NULL,
+		user_id    TEXT NOT NULL,
+		status     TEXT NOT NULL,
+		note       TEXT NOT NULL DEFAULT '',
+		actor      TEXT NOT NULL DEFAULT '',
+		updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+		PRIMARY KEY (match_id, user_id)
+	)`,
+	// When an admin last renamed the player (player_rename.go, Unix s): a
+	// launcher token issued before it carries the old name.
+	`ALTER TABLE player_state ADD COLUMN name_changed_at INTEGER NOT NULL DEFAULT 0`,
+	// Market prices and sales set on the admin dashboard (market_pricing.go):
+	// an override per price key (the code's value is the default), and sales
+	// (times in Unix s) on top of the campaigns in market_campaigns.go.
+	`CREATE TABLE IF NOT EXISTS market_price_overrides (
+		key        TEXT PRIMARY KEY,
+		amount     INTEGER NOT NULL,
+		updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`,
+	`CREATE TABLE IF NOT EXISTS market_sales (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		name       TEXT NOT NULL,
+		percent    INTEGER NOT NULL,
+		scope      TEXT NOT NULL,
+		start_at   INTEGER NOT NULL,
+		end_at     INTEGER NOT NULL,
+		created_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`,
+	// Tech tree costs per node set on the admin dashboard (techtree_costs.go):
+	// field "xp" (research) or "price" (credits; GP for a hero), amount NULL
+	// = keep the code's value and only record its status and source.
+	`CREATE TABLE IF NOT EXISTS techtree_cost_overrides (
+		item_id    INTEGER NOT NULL,
+		field      TEXT NOT NULL,
+		amount     INTEGER,
+		status     TEXT NOT NULL DEFAULT 'guess',
+		source     TEXT NOT NULL DEFAULT '',
+		updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+		PRIMARY KEY (item_id, field)
+	)`,
+	// The balancing editor (tune_editor.go): the working draft, one row per
+	// changed field (value as JSON), and every published version with the
+	// full set of its changes.
+	`CREATE TABLE IF NOT EXISTS tune_draft (
+		table_name TEXT NOT NULL,
+		row_name   TEXT NOT NULL,
+		field      TEXT NOT NULL,
+		value      TEXT NOT NULL,
+		updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+		PRIMARY KEY (table_name, row_name, field)
+	)`,
+	`CREATE TABLE IF NOT EXISTS tune_versions (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		created_at TEXT NOT NULL DEFAULT (datetime('now')),
+		actor      TEXT NOT NULL DEFAULT '',
+		note       TEXT NOT NULL DEFAULT '',
+		changes    TEXT NOT NULL
+	)`,
+	// The player's clock as their launcher reports it on Play
+	// (player_clock.go): UTC offset in minutes and the Windows short-time
+	// pattern, so Server chat lines carry the player's own local time.
+	`CREATE TABLE IF NOT EXISTS player_clock (
+		user_id    TEXT PRIMARY KEY,
+		utc_offset INTEGER NOT NULL,
+		pattern    TEXT NOT NULL DEFAULT '',
+		am         TEXT NOT NULL DEFAULT '',
+		pm         TEXT NOT NULL DEFAULT '',
+		updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`,
+	// A balance stops at what the wire and the Go side hold: 2147483647
+	// (int32). The columns are 64-bit and every earning is added in SQL
+	// ("soft_currency = soft_currency + ?"), so nothing stopped a sum there;
+	// the first value past int32 failed the Scan of the whole player_state
+	// row, and the player was served a default account (player_state.go,
+	// loadMmogPlayerState) -- at every login, until the row was repaired by
+	// hand. Highest stored on 2026-11-10: free XP 705 million, credits and GP
+	// 224 million, so nobody has been there. One trigger per statement kind;
+	// SQLite does not re-fire a trigger from its own UPDATE
+	// (recursive_triggers is off), and the WHEN is false afterwards anyway.
+	`CREATE TRIGGER IF NOT EXISTS player_state_int32_update
+	AFTER UPDATE OF soft_currency, premium_currency, free_xp, current_xp, rank_xp ON player_state
+	WHEN NEW.soft_currency > 2147483647 OR NEW.premium_currency > 2147483647 OR NEW.free_xp > 2147483647
+		OR NEW.current_xp > 2147483647 OR NEW.rank_xp > 2147483647
+	BEGIN
+		UPDATE player_state SET
+			soft_currency = MIN(soft_currency, 2147483647),
+			premium_currency = MIN(premium_currency, 2147483647),
+			free_xp = MIN(free_xp, 2147483647),
+			current_xp = MIN(current_xp, 2147483647),
+			rank_xp = MIN(rank_xp, 2147483647)
+		WHERE user_id = NEW.user_id;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS player_state_int32_insert
+	AFTER INSERT ON player_state
+	WHEN NEW.soft_currency > 2147483647 OR NEW.premium_currency > 2147483647 OR NEW.free_xp > 2147483647
+		OR NEW.current_xp > 2147483647 OR NEW.rank_xp > 2147483647
+	BEGIN
+		UPDATE player_state SET
+			soft_currency = MIN(soft_currency, 2147483647),
+			premium_currency = MIN(premium_currency, 2147483647),
+			free_xp = MIN(free_xp, 2147483647),
+			current_xp = MIN(current_xp, 2147483647),
+			rank_xp = MIN(rank_xp, 2147483647)
+		WHERE user_id = NEW.user_id;
+	END`,
+	// The same for a ship's XP (highest stored 2026-11-10: 254,522).
+	`CREATE TRIGGER IF NOT EXISTS player_ship_xp_int32_update
+	AFTER UPDATE OF xp ON player_ship_xp
+	WHEN NEW.xp > 2147483647
+	BEGIN
+		UPDATE player_ship_xp SET xp = 2147483647 WHERE user_id = NEW.user_id AND ship_id = NEW.ship_id;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS player_ship_xp_int32_insert
+	AFTER INSERT ON player_ship_xp
+	WHEN NEW.xp > 2147483647
+	BEGIN
+		UPDATE player_ship_xp SET xp = 2147483647 WHERE user_id = NEW.user_id AND ship_id = NEW.ship_id;
+	END`,
+	// Admin dashboard, 2026-11-12 (admin_moderation.go, admin_player_profile.go).
+	// A ban may end by itself: expires_at is '' for a permanent ban, else the
+	// UTC time "YYYY-MM-DD HH:MM:SS" (the format datetime('now') writes, so
+	// the two compare as text).
+	`ALTER TABLE admin_bans ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`,
+	// A muted player stays online and can play; their chat lines are dropped.
+	// expires_at as in admin_bans.
+	`CREATE TABLE IF NOT EXISTS admin_chat_mutes (
+		user_id    TEXT PRIMARY KEY,
+		reason     TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL DEFAULT (datetime('now')),
+		expires_at TEXT NOT NULL DEFAULT ''
+	)`,
+	// Free-text notes an admin keeps on an account (never shown to the player).
+	`CREATE TABLE IF NOT EXISTS admin_player_notes (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id    TEXT NOT NULL,
+		note       TEXT NOT NULL,
+		actor      TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`,
+	`CREATE INDEX IF NOT EXISTS admin_player_notes_user ON admin_player_notes(user_id, id)`,
+	// APPEND ONLY from here on: migrations are numbered by their position
+	// (see migrate), so an entry inserted higher up shifts every later one.
+	// client_logs was first inserted after player_clock (2026-11-17) and ran
+	// only because every shifted entry was a repeatable CREATE; moved here.
+	// Game logs the launcher uploads after a session (client_logs.go). The
+	// file itself is on disk (path, relative to the client-logs folder);
+	// log_modified is the log's own time stamp, so a retried upload of the
+	// same file is recognised.
+	`CREATE TABLE IF NOT EXISTS client_logs (
+		id               INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id          TEXT NOT NULL,
+		uploaded_at      TEXT NOT NULL DEFAULT (datetime('now')),
+		log_modified     INTEGER NOT NULL DEFAULT 0,
+		exit_code        INTEGER NOT NULL DEFAULT -1,
+		crashed          INTEGER NOT NULL DEFAULT 0,
+		seconds          INTEGER NOT NULL DEFAULT 0,
+		late             INTEGER NOT NULL DEFAULT 0,
+		launcher_version TEXT NOT NULL DEFAULT '',
+		bytes            INTEGER NOT NULL DEFAULT 0,
+		path             TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS client_logs_user ON client_logs(user_id, id)`,
+	// Custom room matches (custom_rooms.go): recorded and played like any
+	// match, but they pay no rewards (battle_result.go).
+	`ALTER TABLE matches ADD COLUMN custom INTEGER NOT NULL DEFAULT 0`,
+	// Crash reports the launcher uploads (client_crashes.go): a zip of the
+	// Windows Error Report the game queued, on disk (path, relative to the
+	// crash-reports folder). report_name is the report's folder name, so a
+	// report is stored once; report_time its folder's time stamp.
+	`CREATE TABLE IF NOT EXISTS client_crashes (
+		id               INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id          TEXT NOT NULL,
+		uploaded_at      TEXT NOT NULL DEFAULT (datetime('now')),
+		report_name      TEXT NOT NULL,
+		report_time      INTEGER NOT NULL DEFAULT 0,
+		exit_code        INTEGER NOT NULL DEFAULT -1,
+		on_exit          INTEGER NOT NULL DEFAULT 0,
+		seconds          INTEGER NOT NULL DEFAULT 0,
+		late             INTEGER NOT NULL DEFAULT 0,
+		launcher_version TEXT NOT NULL DEFAULT '',
+		files            INTEGER NOT NULL DEFAULT 0,
+		bytes            INTEGER NOT NULL DEFAULT 0,
+		path             TEXT NOT NULL
+	)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS client_crashes_report ON client_crashes(user_id, report_name)`,
+	// How a player queues, set with the /pvp-only and /pvp chat commands
+	// (queue_prefs.go; operator 2026-11-25). user_id undashed, lower case.
+	// pvp_only 1: only players, no bots (a separate pool); 0: today's
+	// matchmaking, bots fill the teams.
+	`CREATE TABLE IF NOT EXISTS player_queue_prefs (
+		user_id    TEXT PRIMARY KEY,
+		pvp_only   INTEGER NOT NULL DEFAULT 0,
+		updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`,
+	// A queue entry and a match in the PvP-only pool (matchmaker: grouped,
+	// backfilled and hosted apart; the host gets DNTeamAI=00).
+	`ALTER TABLE queue_entries ADD COLUMN pvp_only INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE matches ADD COLUMN pvp_only INTEGER NOT NULL DEFAULT 0`,
+	// Staff accounts (staff.go; operator 2026-11-25): a player account with
+	// a role -- admin (everything), moderator, balancer -- for the dashboard
+	// (own sign-in, limited pages) and the in-game "/" commands. user_id is
+	// the 32-hex player id; added_by names who granted it.
+	`CREATE TABLE IF NOT EXISTS staff (
+		user_id    TEXT PRIMARY KEY,
+		role       TEXT NOT NULL,
+		added_by   TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`,
+	// Dashboard sign-ins of staff accounts: the SHA-256 of the session token
+	// (the token itself is only ever in the browser), its account and expiry.
+	`CREATE TABLE IF NOT EXISTS staff_sessions (
+		token_hash TEXT PRIMARY KEY,
+		user_id    TEXT NOT NULL,
+		created_at TEXT NOT NULL DEFAULT (datetime('now')),
+		expires_at TEXT NOT NULL,
+		ip         TEXT NOT NULL DEFAULT ''
+	)`,
+	`CREATE INDEX IF NOT EXISTS staff_sessions_user ON staff_sessions(user_id)`,
+	// Staff two-factor sign-in (staff_totp.go): the RFC 6238 secret (base32;
+	// '' = not set up yet, set up at the next sign-in) and the last time step
+	// a code was accepted for, so a code works once.
+	`ALTER TABLE staff ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE staff ADD COLUMN totp_step INTEGER NOT NULL DEFAULT 0`,
+	// Who was put into which match, kept after the slot goes (2026-12-09,
+	// battle_member.go). A slot is deleted by the player's YA_LeaveMatchmaking,
+	// which the client also sends on reaching the hangar, so a slot alone
+	// cannot say whether a player joining a host belongs there: a reconnect
+	// whose routine leave came first would look like a stranger. Filled by a
+	// trigger on every slot insert (matchmaker, backfill, custom rooms alike),
+	// and once from the slots there are now.
+	`CREATE TABLE IF NOT EXISTS match_members (
+		match_id TEXT NOT NULL,
+		user_id  TEXT NOT NULL,
+		added_at TEXT NOT NULL DEFAULT (datetime('now')),
+		PRIMARY KEY (match_id, user_id)
+	)`,
+	`CREATE TRIGGER IF NOT EXISTS match_slots_member
+	AFTER INSERT ON match_slots
+	BEGIN
+		INSERT OR IGNORE INTO match_members(match_id, user_id) VALUES (NEW.match_id, NEW.user_id);
+	END`,
+	`INSERT OR IGNORE INTO match_members(match_id, user_id) SELECT match_id, user_id FROM match_slots`,
+	// The host's -MatchID is how a battle server names its match (/battle/*).
+	`CREATE INDEX IF NOT EXISTS matches_battle_match_id ON matches(battle_match_id)`,
 }
 
 func Open(path string) (*sql.DB, error) {

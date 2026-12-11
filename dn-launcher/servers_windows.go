@@ -3,14 +3,21 @@
 package main
 
 // Server picker: the launcher window's Server, Change... and the setup
-// bunny's first step. A player stays on the server this launcher was built or
-// configured for (Config.Server -- "Default server"), picks This PC for a
-// server they run themselves, or adds any other server by address. The choice
-// is kept per Windows user in settings.json and beats dn-launcher.json's
-// server, which stays the default entry.
+// bunny's first step (originally PR #81 by starveil-bunny). In this order:
 //
-// A server other than the default brings its own CA. The launcher fetches it
-// from that server's gateway (GET /dn/ca.crt, gateway/main.go), checks that it
+//   - the server this launcher was built or configured for (Config.Server,
+//     "Default server");
+//   - This PC, for a server the player runs themselves;
+//   - the servers of the server list (serverlist.go, "listed");
+//   - servers the player added by address ("custom").
+//
+// The choice is kept per Windows user in settings.json and beats
+// dn-launcher.json's server, which stays the default entry. With no choice
+// made and nothing built in, the first listed server is used.
+//
+// A listed server's CA comes from the list (GitHub's verified HTTPS vouches
+// for it) when it has one. Any other server brings its own:
+// the launcher fetches it from that server's gateway (GET /dn/ca.crt, gateway/main.go), checks that it
 // really issued the certificate the gateway presented, and keeps it as
 // servers\<key>.crt. The usual certificate screen then shows its fingerprint
 // before anything is installed: trust on first use, with the fingerprint as
@@ -36,6 +43,31 @@ import (
 	"time"
 )
 
+// Kinds of picker entry.
+const (
+	serverKindDefault = "default"
+	serverKindLocal   = "local"
+	serverKindListed  = "listed"
+	serverKindCustom  = "custom"
+)
+
+// serverChoice is one entry of the picker.
+type serverChoice struct {
+	Kind        string
+	ListID      string // listed: the list's id
+	Name        string
+	Description string
+	Address     string // "" for the default
+	WebPort     string // "" = 443
+	// GatewayPort / FirmamentPort are a listed server's game ports ("" =
+	// the configured ones, 65443 / 48843 by default).
+	GatewayPort   string
+	FirmamentPort string
+	// CA is a listed server's CA from the list; nil = ask the server.
+	CA []byte
+}
+
+// savedServer is a server the player added, as kept in settings.json.
 type savedServer struct {
 	Name    string `json:"name"`
 	Address string `json:"address"`
@@ -46,36 +78,76 @@ type savedServer struct {
 const thisPCAddress = "127.0.0.1"
 
 // hostGuideURL is where "How to host a server" goes: the README's setup.
-const hostGuideURL = "https://github.com/darkace1998/Dreadnought-Revival-project#readme"
+const hostGuideURL = "https://github.com/Dreadnought-Revival/Dreadnought-Revival-server#readme"
 
 // baseConfig is the configuration before any choice made in the window
 // (dn-launcher.json + build-time defaults): the Default server entry.
 var baseConfig Config
 
-// id is how the page and settings.json name a server: "" for the default,
-// else address[:web port].
+// servers is the server list for this run (serverlist.go).
+var servers serverList
+
+// currentServerName is the name of the server in use.
+var currentServerName = "Default server"
+
+// id is how settings.json names an added server: address[:web port].
 func (s savedServer) id() string {
-	if s.Address == "" {
-		return ""
-	}
 	if s.WebPort != "" && s.WebPort != "443" {
 		return s.Address + ":" + s.WebPort
 	}
 	return s.Address
 }
 
+func (s savedServer) key() string { return fileKey(s.id()) }
+
+// choice is the picker entry for an added server (or This PC).
+func (s savedServer) choice() serverChoice {
+	kind := serverKindCustom
+	if s.Address == thisPCAddress {
+		kind = serverKindLocal
+	}
+	return serverChoice{Kind: kind, Name: s.Name, Address: s.Address, WebPort: s.WebPort}
+}
+
+func listedChoice(l listedServer) serverChoice {
+	return serverChoice{Kind: serverKindListed, ListID: l.ID, Name: l.Name, Description: l.Description,
+		Address: l.Host, WebPort: portString(l.WebPort), GatewayPort: portString(l.GatewayPort),
+		FirmamentPort: portString(l.FirmamentPort), CA: l.caDER}
+}
+
+// id is how the page and settings.json name a server: "" for the default,
+// "list:<id>" for a listed one, else address[:web port].
+func (s serverChoice) id() string {
+	switch s.Kind {
+	case serverKindDefault:
+		return ""
+	case serverKindListed:
+		return "list:" + s.ListID
+	}
+	return s.displayAddress()
+}
+
 // key is id() made safe for a file name.
-func (s savedServer) key() string {
+func (s serverChoice) key() string { return fileKey(s.id()) }
+
+func fileKey(id string) string {
 	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
 			return r
 		}
 		return '_'
-	}, s.id())
+	}, id)
 }
 
-func (s savedServer) caFile() string {
+func (s serverChoice) caFile() string {
 	return filepath.Join(filepath.Dir(settingsPath()), "servers", s.key()+".crt")
+}
+
+func (s serverChoice) displayAddress() string {
+	if s.WebPort != "" && s.WebPort != "443" {
+		return s.Address + ":" + s.WebPort
+	}
+	return s.Address
 }
 
 // parseServerAddress takes what a player types: "host", "host:port", with or
@@ -104,57 +176,71 @@ func parseServerAddress(text string) (savedServer, error) {
 }
 
 // serverChoices is every entry the picker shows, default first.
-func serverChoices(settings launcherSettings) []savedServer {
+func serverChoices(settings launcherSettings) []serverChoice {
 	def := baseConfig.Server
 	if def == "" {
 		def = baseConfig.GatewayIP
 	}
-	out := []savedServer{{Name: "Default server", Address: ""}}
+	out := []serverChoice{{Kind: serverKindDefault, Name: "Default server"}}
 	if def != thisPCAddress && def != "localhost" {
-		out = append(out, savedServer{Name: "This PC", Address: thisPCAddress})
+		out = append(out, serverChoice{Kind: serverKindLocal, Name: "This PC", Address: thisPCAddress})
+	}
+	for _, l := range servers.Servers {
+		out = append(out, listedChoice(l))
 	}
 	for _, s := range settings.Servers {
 		if s.Address != "" && s.id() != thisPCAddress {
-			out = append(out, s)
+			out = append(out, s.choice())
 		}
 	}
 	return out
 }
 
-func findServer(settings launcherSettings, id string) (savedServer, bool) {
+func findServer(settings launcherSettings, id string) (serverChoice, bool) {
 	for _, s := range serverChoices(settings) {
 		if s.id() == id {
 			return s, true
 		}
 	}
-	return savedServer{}, false
+	return serverChoice{}, false
 }
 
 // configFor is baseConfig pointed at choice.
-func configFor(choice savedServer) Config {
+func configFor(choice serverChoice) Config {
 	cfg := baseConfig
-	if choice.Address == "" {
+	if choice.Kind == serverKindDefault {
 		return cfg
 	}
 	cfg.Server, cfg.WebPort = choice.Address, choice.WebPort
+	if choice.GatewayPort != "" {
+		cfg.GatewayPort = choice.GatewayPort
+	}
+	if choice.FirmamentPort != "" {
+		cfg.FirmamentPort = choice.FirmamentPort
+	}
 	// runMachineSetup fills both from the resolved address; a firmament_host
 	// in dn-launcher.json belongs to the default server.
 	cfg.GatewayIP, cfg.FirmamentHost = "", ""
-	cfg.caFile = choice.caFile()
+	cfg.caDER, cfg.caFile, cfg.caSource = nil, "", caSourceServer
+	if choice.CA != nil {
+		cfg.caDER, cfg.caSource = choice.CA, caSourceList
+	} else {
+		cfg.caFile = choice.caFile()
+	}
 	return cfg
 }
 
 // selectServer points the launcher at choice: fetches the server's CA when it
 // has none yet, then reruns runMachineSetup. On failure the previous setup is
 // put back by the caller.
-func selectServer(exeDir string, choice savedServer) (Config, error) {
+func selectServer(exeDir string, choice serverChoice) (Config, error) {
 	cfg := configFor(choice)
-	if choice.Address != "" {
-		ip, err := resolveServerIP(choice.Address)
-		if err != nil {
-			return cfg, err
-		}
+	if cfg.caFile != "" {
 		if _, err := os.Stat(cfg.caFile); errors.Is(err, os.ErrNotExist) {
+			ip, err := resolveServerIP(choice.Address)
+			if err != nil {
+				return cfg, err
+			}
 			der, err := fetchServerCA(ip, choice.WebPort)
 			if err != nil {
 				return cfg, err
@@ -171,6 +257,7 @@ func selectServer(exeDir string, choice savedServer) (Config, error) {
 		return cfg, err
 	}
 	credentialServer = choice.key()
+	currentServerName = choice.Name
 	return cfg, nil
 }
 
@@ -302,19 +389,33 @@ func gatewayPort(ip string) string {
 // or the default when that server cannot be reached right now.
 func applySavedServer(exeDir string, cfg Config) (Config, error) {
 	baseConfig = cfg
+	servers = loadServerList(cfg.ServerListURL)
 	settings := loadSettings()
-	if settings.Server == "" {
-		return cfg, runMachineSetup(exeDir, &cfg)
+	if settings.Server != "" {
+		if choice, ok := findServer(settings, settings.Server); ok {
+			picked, err := selectServer(exeDir, choice)
+			if err == nil {
+				return picked, nil
+			}
+			fmt.Printf("[!] %s: %v -- using the default server for now.\n", choice.Name, err)
+		} else {
+			fmt.Printf("[!] The chosen server %q is no longer offered -- using the default server.\n", settings.Server)
+		}
 	}
-	choice, ok := findServer(settings, settings.Server)
-	if ok {
-		picked, err := selectServer(exeDir, choice)
+	return applyFallbackServer(exeDir, cfg)
+}
+
+// applyFallbackServer is the first listed server when nothing is built in,
+// else the default.
+func applyFallbackServer(exeDir string, cfg Config) (Config, error) {
+	if defaultUnset() && len(servers.Servers) > 0 {
+		picked, err := selectServer(exeDir, listedChoice(servers.Servers[0]))
 		if err == nil {
 			return picked, nil
 		}
-		fmt.Printf("[!] %s: %v -- using the default server for now.\n", settings.Server, err)
+		fmt.Printf("[!] %s: %v\n", servers.Servers[0].Name, err)
 	}
-	credentialServer = ""
+	credentialServer, currentServerName = "", "Default server"
 	return cfg, runMachineSetup(exeDir, &cfg)
 }
 
@@ -324,32 +425,28 @@ func (a *launcherAPI) serverInfo() map[string]any {
 	settings := loadSettings()
 	current := credentialServer // key of the server in use; "" = default
 	list := []map[string]any{}
-	def := baseConfig.Server
-	if def == "" {
-		def = baseConfig.GatewayIP
-	}
-	currentName := "Default server"
 	for _, s := range serverChoices(settings) {
-		kind, addr := "custom", s.id()
+		addr := s.displayAddress()
 		selected := s.key() == current
-		switch {
-		case s.Address == "":
+		switch s.Kind {
+		case serverKindDefault:
 			if defaultUnset() {
-				continue // nothing built in: the player types a server instead
+				continue // nothing built in: the player picks a server instead
 			}
-			kind, addr = "default", def
-		case s.Address == thisPCAddress:
+			addr = baseConfig.Server
+			if addr == "" {
+				addr = baseConfig.GatewayIP
+			}
+		case serverKindLocal:
 			if !selected {
 				continue // listed once picked (typing localhost / 127.0.0.1)
 			}
-			kind = "local"
 		}
-		if selected {
-			currentName = s.Name
-		}
-		list = append(list, map[string]any{"id": s.id(), "name": s.Name, "address": addr, "kind": kind, "selected": selected})
+		list = append(list, map[string]any{"id": s.id(), "name": s.Name, "description": s.Description,
+			"address": addr, "kind": s.Kind, "selected": selected})
 	}
-	return map[string]any{"list": list, "current": currentName, "unset": current == "" && defaultUnset()}
+	return map[string]any{"list": list, "current": currentServerName,
+		"unset": current == "" && defaultUnset(), "source": servers.Source}
 }
 
 // defaultUnset: no server built in or in dn-launcher.json, only the old
@@ -360,16 +457,18 @@ func defaultUnset() bool {
 
 // UseServer switches to a listed server (id "" = the default).
 func (a *launcherAPI) UseServer(id string) map[string]any {
+	a.netMu.Lock()
+	defer a.netMu.Unlock()
 	settings := loadSettings()
 	choice, ok := findServer(settings, id)
 	if !ok {
 		return map[string]any{"ok": false, "error": "That server is not in the list."}
 	}
-	prevCfg, prevKey := a.cfg, credentialServer
+	prevCfg, prevKey, prevName := a.config(), credentialServer, currentServerName
 	cfg, err := selectServer(a.exeDir, choice)
 	if err != nil {
 		restore := prevCfg
-		credentialServer = prevKey
+		credentialServer, currentServerName = prevKey, prevName
 		_ = runMachineSetup(a.exeDir, &restore)
 		var need *needsCAError
 		if errors.As(err, &need) {
@@ -377,16 +476,12 @@ func (a *launcherAPI) UseServer(id string) map[string]any {
 		}
 		return map[string]any{"ok": false, "error": capitalise(err.Error())}
 	}
-	settings.Server = choice.id()
-	if err := saveSettings(settings); err != nil {
+	if err := updateSettings(func(s *launcherSettings) bool { s.Server = choice.id(); return true }); err != nil {
 		return map[string]any{"ok": false, "error": "Could not save the setting: " + err.Error()}
 	}
 	a.mu.Lock()
 	a.cfg = cfg
-	a.token, a.username = "", ""
-	if creds, ok := loadCredentials(); ok && !launcherTokenExpired(creds.Token) {
-		a.token, a.username = creds.Token, creds.Username
-	}
+	a.loadSaved()
 	a.mu.Unlock()
 	out := a.Init()
 	out["ok"] = true
@@ -432,7 +527,7 @@ func (a *launcherAPI) AddServer(name, address string) map[string]any {
 // the fingerprint for the player to confirm, as for any other server.
 func (a *launcherAPI) SetServerCA(id, text string) map[string]any {
 	choice, ok := findServer(loadSettings(), id)
-	if !ok || choice.Address == "" {
+	if !ok || choice.Kind == serverKindDefault {
 		return map[string]any{"ok": false, "needs_ca": true, "id": id, "error": "That server is not in the list."}
 	}
 	fail := func(msg string) map[string]any {
@@ -473,7 +568,7 @@ func (a *launcherAPI) SetServerCA(id, text string) map[string]any {
 func (a *launcherAPI) RemoveServer(id string) map[string]any {
 	settings := loadSettings()
 	s, ok := findServer(settings, id)
-	if !ok || s.Address == "" || s.Address == thisPCAddress {
+	if !ok || s.Kind != serverKindCustom {
 		return map[string]any{"ok": false, "error": "That server cannot be removed."}
 	}
 	inUse := s.key() == credentialServer

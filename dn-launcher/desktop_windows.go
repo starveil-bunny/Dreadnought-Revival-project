@@ -19,6 +19,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -33,18 +34,27 @@ const newsURL = "https://legacyapi.prod.greybox.sixfoot.live/v2/dreadnought/laun
 
 // runDesktopLauncher shows the launcher window and returns once it is closed.
 // false means WebView2 is not available and nothing was shown.
+//
+// One launcher at a time: while the game runs the window is hidden, so a
+// player who starts the exe again gets that window back instead of a second
+// one (showRunningLauncher). The launcher an update starts skips the check:
+// the old one is still closing.
 func runDesktopLauncher(exeDir string, cfg Config) bool {
 	if v := webView2RuntimeVersion(); v == "" {
 		return false
 	} else {
 		fmt.Printf("[*] WebView2 runtime %s\n", v)
 	}
+	if os.Getenv(afterUpdateEnv) == "" && showRunningLauncher() {
+		fmt.Println("[*] The launcher is already running; showing its window.")
+		return true
+	}
 	dataDir := filepath.Join(os.Getenv("LOCALAPPDATA"), "DreadnoughtPrivateServer", "WebView2")
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		AutoFocus: true,
 		DataPath:  dataDir,
 		WindowOptions: webview2.WindowOptions{
-			Title: "Dreadnought — Private Server",
+			Title: "Dreadnought Revival — Private Server",
 			// Group icon #1 from winres/winres.json (rsrc_windows_amd64.syso);
 			// 0 would give the window the generic application icon.
 			IconId: 1,
@@ -61,6 +71,43 @@ func runDesktopLauncher(exeDir string, cfg Config) bool {
 	makeBorderless(uintptr(w.Window()))
 
 	api := newLauncherAPI(exeDir, cfg, func() uintptr { return uintptr(w.Window()) })
+	hwnd := uintptr(w.Window())
+
+	// The tray icon and the hidden window behind it (tray_windows.go). Its
+	// handlers run on this (the UI) thread.
+	var gameResult atomic.Value // the last WaitGame result, for gameExit
+	var icon *tray
+	icon, err := newTray("Dreadnought Revival", trayHandlers{
+		show: func() { showWindow(hwnd) },
+		hide: func() { _, _, _ = procShowWindow.Call(hwnd, swHide) },
+		gameExit: func() {
+			// The game has closed: back on screen, with a fresh page.
+			showWindow(hwnd)
+			b, _ := json.Marshal(gameResult.Load())
+			w.Eval("dnGameExited(" + string(b) + ")")
+		},
+		playEnabled: func() bool { return !api.GameRunning() },
+		command: func(cmd int) {
+			switch cmd {
+			case trayCmdOpen:
+				showWindow(hwnd)
+			case trayCmdPlay:
+				showWindow(hwnd)
+				w.Eval("dnTrayPlay()")
+			case trayCmdLogs:
+				b, _ := json.Marshal(api.OpenLogs())
+				w.Eval("dnTrayLogs(" + string(b) + ")")
+			case trayCmdQuit:
+				w.Terminate()
+			}
+		},
+	})
+	if err != nil {
+		// Without it the window never hides: it could not be brought back.
+		fmt.Printf("[!] No tray icon (%v); the launcher stays on the taskbar.\n", err)
+		icon = nil
+	}
+	defer icon.close()
 
 	// reply runs js on the UI thread with a JSON argument.
 	reply := func(fn string, v any) {
@@ -94,12 +141,13 @@ func runDesktopLauncher(exeDir string, cfg Config) bool {
 	_ = w.Bind("dnSetServerCA", func(id, text string) {
 		go func() { reply("dnServerResult", api.SetServerCA(id, text)) }()
 	})
-	_ = w.Bind("dnAssets", api.Assets)
 	_ = w.Bind("dnOpenURL", api.OpenURL)
+	// gwog's patch (gwogmod_windows.go): a few file deletions.
+	_ = w.Bind("dnRemoveGwogMod", api.RemoveGwogMod)
+	_ = w.Bind("dnKeepGwogMod", api.KeepGwogMod)
 	// The window has no frame (as the original's "windowFrame": "Borderless"),
 	// so the page moves, minimizes and closes it.
 	_ = w.Bind("dnWindow", func(action string) {
-		hwnd := uintptr(w.Window())
 		switch action {
 		case "move":
 			// Hand the drag to Windows as if the press were on a title bar.
@@ -111,14 +159,47 @@ func runDesktopLauncher(exeDir string, cfg Config) bool {
 			// The display scale changed under the window (launcher.html).
 			fitWindow(hwnd, false)
 		case "minimize":
-			_, _, _ = procShowWindow.Call(hwnd, swMinimize)
+			if icon.shown() && loadSettings().TrayMinimize {
+				_, _, _ = procShowWindow.Call(hwnd, swHide)
+			} else {
+				_, _, _ = procShowWindow.Call(hwnd, swMinimize)
+			}
 		case "close":
-			w.Terminate()
+			// With the tray option, closing while the game runs keeps the
+			// launcher waiting in the tray for the game to close.
+			if icon.shown() && api.GameRunning() && loadSettings().TrayMinimize {
+				_, _, _ = procShowWindow.Call(hwnd, swHide)
+			} else {
+				w.Terminate()
+			}
 		}
 	})
+	// Windows asks before a certificate is removed, so these stay on the UI
+	// thread too (certs_windows.go).
+	_ = w.Bind("dnCleanCerts", api.CleanCerts)
+	_ = w.Bind("dnCerts", api.Certs)
+	_ = w.Bind("dnRemoveCert", api.RemoveCert)
 	// Network calls run off the UI thread and report back through a callback.
-	_ = w.Bind("dnSubmit", func(mode, username, identifier, password string) {
-		go func() { reply("dnAuthResult", api.Submit(mode, username, identifier, password)) }()
+	_ = w.Bind("dnSubmit", func(mode, username, identifier, password string, remember bool) {
+		go func() { reply("dnAuthResult", api.Submit(mode, username, identifier, password, remember)) }()
+	})
+	// "Forgot password?" (account.go): network, so off the UI thread.
+	_ = w.Bind("dnReset", func(step, email, code, password string) {
+		go func() { reply("dnResetResult", api.PasswordReset(step, email, code, password)) }()
+	})
+	// Launcher updates (update_windows.go): network, so off the UI thread.
+	_ = w.Bind("dnCheckUpdate", func() {
+		go func() { reply("dnUpdateResult", api.CheckUpdate()) }()
+	})
+	_ = w.Bind("dnApplyUpdate", func() {
+		go func() {
+			r := api.ApplyUpdate()
+			reply("dnUpdateApplied", r)
+			if r["ok"] == true {
+				time.Sleep(1500 * time.Millisecond)
+				w.Dispatch(w.Terminate)
+			}
+		}()
 	})
 	_ = w.Bind("dnNews", func() {
 		go func() { reply("dnNewsResult", api.News()) }()
@@ -147,14 +228,29 @@ func runDesktopLauncher(exeDir string, cfg Config) bool {
 		go w.Dispatch(func() { w.SetHtml(pageFor(name)) })
 		return true
 	})
+	_ = w.Bind("dnPatchNotes", func() {
+		go func() { reply("dnPatchNotesResult", api.PatchNotes()) }()
+	})
 	_ = w.Bind("dnPlay", func() {
 		go func() {
 			r := api.Play()
+			wait := r["ok"] == true && icon != nil && !loadSettings().CloseOnPlay
+			r["waiting"] = wait
 			reply("dnPlayResult", r)
-			if r["ok"] == true {
-				time.Sleep(2500 * time.Millisecond)
-				w.Dispatch(w.Terminate)
+			if r["ok"] != true {
+				return
 			}
+			time.Sleep(2500 * time.Millisecond)
+			if !wait {
+				w.Dispatch(w.Terminate)
+				return
+			}
+			// Out of the way while the game runs, back when it closes. The
+			// launcher holds nothing of the game's meanwhile: only its process
+			// handle.
+			icon.post(wmTrayHide)
+			gameResult.Store(api.WaitGame())
+			icon.post(wmTrayGameExit)
 		}()
 	})
 
@@ -184,7 +280,8 @@ func gameInfo(exeDir string, cfg Config) map[string]any {
 	if p == "" {
 		return map[string]any{"path": "", "source": ""}
 	}
-	return map[string]any{"path": gameInstallRoot(p), "source": source}
+	return map[string]any{"path": gameInstallRoot(p), "source": source,
+		"gwogMod": gwogModInfo(exeDir, cfg), "gwogKept": loadSettings().GwogKeep}
 }
 
 func fetchNews() ([]newsTile, error) {
@@ -255,6 +352,9 @@ const (
 	wmNCLButtonDown         = 0x00A1
 	htCaption               = 2
 	swMinimize              = 6
+	swHide                  = 0
+	swShow                  = 5
+	swRestore               = 9
 	monitorDefaultToNearest = 2
 )
 
@@ -268,6 +368,17 @@ type monitorInfo struct {
 	Monitor winRect
 	Work    winRect
 	Flags   uint32
+}
+
+// showWindow brings the launcher window back: from hidden (tray, a running
+// game) or minimized, and to the front.
+func showWindow(hwnd uintptr) {
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+	} else {
+		_, _, _ = procShowWindow.Call(hwnd, swShow)
+	}
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
 }
 
 // makeBorderless drops the title bar and the sizing border, keeping the

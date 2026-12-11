@@ -14,14 +14,27 @@ A community private server for the discontinued game **Dreadnought** (UE4 4.13.1
 Why this split (2026-08-14, replacing a narrower rule): the battle server is missing whole categories of state because it performs no login — e.g. the orbit gate reads `AYPlayerReplicationInfo::m_highestFleetUnlocked` (`+0x948`), real backend data the host can't have. The old rule forbade writing that byte as an "orbit flag"; it isn't one.
 
 Guidance that remains (as judgment, not gate):
-- Prefer **supplying data the engine would have had** over **fabricating a value that satisfies a check**. Registering precast loadouts the host never received = first kind; writing an arbitrary tier to pass a comparison = second (the second produced a pawn that could shoot but not move — `AGENT-CHAT C32.4`).
-- Keep host mods **optional at runtime** (`battle-server-mod/README.md`) so a match can still be diagnosed with them off.
+- Prefer **supplying data the engine would have had** over **fabricating a value that satisfies a check**. Registering the precast loadouts the host never received is the first kind; writing an arbitrary tier to get past a comparison is the second. The first tends to work; the second produced a pawn that could shoot but not move (`AGENT-CHAT C32.4`).
+- Keep host mods **optional at runtime** in one sense only: removing `wer.dll` must leave a working (if degraded) stack. Do NOT give every feature its own switch file (operator 2026-11-01; 38 were removed). Add a switch only for a genuinely risky change or a smoke test, and remove it once a live match has confirmed the feature. See `battle-server-mod/README.md`, "Switches".
 
-A Go workspace (`go.work`, Go 1.24+) of independent modules under `github.com/darkace1998/Dreadnought-Revival-project/<service>`.
+A Go workspace (`go.work`, Go 1.24+ required) of independent modules under `github.com/Dreadnought-Revival/Dreadnought-Revival-server/<service>`.
+
+## Repositories
+
+Since 2026-11-05 the project lives under the [Dreadnought-Revival](https://github.com/Dreadnought-Revival) organisation:
+
+| Repository | Local checkout | Contents |
+| --- | --- | --- |
+| [Dreadnought-Revival-server](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server) | this one (branch `main`) | every service, `dn-dedicated`, `battle-server-mod/`, data, docs, skills |
+| [Dreadnought-Revival-Launcher](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Launcher) | `../Dreadnought-Revival-Launcher` | the Windows launcher (was `dn-launcher/` here; history kept) |
+| [Dreadnought-Revival-Page](https://github.com/Dreadnought-Revival/Dreadnought-Revival-Page) | — | the project website (in progress) |
+
+The old `darkace1998/Dreadnought-Revival-project` is archived; issue and PR numbers before the move refer to it. Module paths are `github.com/Dreadnought-Revival/Dreadnought-Revival-server/<service>`. The JWT issuer string `"Dreadnought-Revival-project"` (`auth-server/jwt`, `mmogbrain/protocol.GatewayJWTIssuer`) is a runtime value every token is checked against, not a link: leave it.
 
 ## Start here
 
-Five skills carry what is expensive to re-derive — load the relevant one BEFORE working, not after a failed attempt:
+Six skills carry the parts of this project that are expensive to re-derive.
+Load the relevant one BEFORE working, not after a failed attempt:
 
 | Skill | Use it when |
 | --- | --- |
@@ -30,6 +43,7 @@ Five skills carry what is expensive to re-derive — load the relevant one BEFOR
 | `dreadnought-rva` | "where does the client do X?"; verifying an RVA before trusting it |
 | `dreadnought-hooks` | adding a MinHook target in `battle-server-mod/` |
 | `dreadnought-verify` | before claiming a fix works |
+| `dreadnought-admin-panel` | changing or documenting the Server Admin dashboard (`mmogbrain/admin_ui/`, `admin_*.go`): auth, pages, endpoints, adding a page |
 
 `AGENT-CHAT.md` is the running log (S## ours, C## client-side project). Read the last few entries first — it records what was tried, what worked, and what was **retracted**, often the more useful half.
 
@@ -43,7 +57,64 @@ Working end to end, verified against a live client: login, hangar, inventory/pur
 
 **The recurring pattern:** the battle server is the client exe, and the original backend fed it from a separate SERVER build not in it — each gap is server-side code the host lacks, filled by `battle-server-mod` or mmogbrain, never by patching the client (player loadouts via `?DNPID=` travel URL + loopback `/battle/loadout`; victory screen via unsolicited `ClientSetTopPlayerMatchStats`; hangar-entry quest-cycle recursion fixed by a real `ContractTable` payload, not a client change).
 
-Open problems and detail live in `issues.md` + GitHub issues (#67 scores, #66/#68/#71 placeholder values — operator-approved, do not chase exact values, statistics overflow, etc.). Recent work: see `AGENT-CHAT.md` tail and `RESUME.md`.
+- **Player loadouts.** mmogbrain adds `?DNPID=<pid>` to the `YA_Connect` travel
+  URL; the mod reads it from `UNetConnection+0x198`, fetches the fit from
+  mmogbrain's loopback `GET /battle/loadout`, and builds the loadout the way the
+  client does.
+- **Victory screen.** The client's end-of-match stage `SetupUIWidgets` waits for
+  `ClientSetTopPlayerMatchStats`, which nothing in this exe sends; the mod sends
+  it (empty) after `ClientStartEndOfMatchTransition`.
+- **Match-end stack overflow** on the host: a local-player RPC loop through
+  `ClientSetPlayerRestrictions`, cut by a re-entrancy guard in the mod.
+- **Hangar-entry quest-cycle recursion.** The reply to `YA_GetDailyContractsData`
+  must carry `ContractTable` (the client's own 24-quest `MPQuestCollection`,
+  generated by `scripts/gen-mpquest-table.py`). We used to send the fields of a
+  different handler, so no quest resolved and the cycle recursed. The July
+  conclusion that this "needs a client-side change" was wrong: the decompile hid
+  the loader's second argument.
+- **dn-dedicated** reaps idle hosts, kills a host's whole process tree by an
+  environment tag, and spares the Wine prefix's shared processes (killing them
+  took down every other host in the prefix).
+
+Open on 2026-09-25, and what became of it (updated 2026-11-05). **Open work is
+tracked in [GitHub issues](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues)** since 2026-11-05 (`issues.md` was retired);
+numbers like #67 in older commits and docs are the [old repository's](https://github.com/darkace1998/Dreadnought-Revival-project/issues).
+
+- **Scores always 0** (old #67): FIXED 2026-09-28, verified live. The mod feeds
+  mmogbrain's `/battle/scoring` table through the client's own parser.
+- **Career goals**: rebuilt 2026-10-09 from the original texts; the goal
+  pairing and targets are still GUESSES ([#3](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues/3)). Tech-tree costs too
+  ([#2](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues/2)).
+- **Match rewards**: paid from the mod's `/battle/result` report; the rewards
+  page was verified live 2026-11-03. The base amounts are still GUESS values
+  (`DN_REWARD_*`): [#1](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues/1).
+- **Daily contracts**: implemented 2026-10-09; claiming verified live 2026-11-03.
+  Since 2026-11-07 a claim also pays GP (not original; operator): 200 by
+  default, changed on the admin dashboard's Economy tab. New accounts start
+  with 10000 GP (was 0). Unverified live.
+- **Statistics screen** overflow: FIXED 2026-10-09 (the reply needs root pids
+  and one root stats entry per pid); filled with real counters since 2026-10-15.
+- **"No selectable ships"** after joining: players joined before the host's game
+  mode started; dn-dedicated now waits for it. Verified 2026-10-03: 13.6% -> ~2%.
+- **Market prices 0 on slow links**: the catalog is now gzipped the way the
+  client unpacks it (`Content-Type: application/gzip`), verified live 2026-11-05.
+- `YA_GameModeEvent` and `YA_LogSpecial` ARE answered (this line said otherwise
+  until 2026-11-05): the first as fire-and-forget telemetry
+  (`response_dispatcher.go`), the second stored as a client report
+  (`client_reports.go`).
+- **Validated by the operator 2026-11-05:** the market catalog without "Field id
+  was not found" errors, Escalation's drop-two-levels rule and the owned-cosmetic
+  offers, the game-mode work now live with the 11-05 DLL (Conquest territory and
+  capture points, Team Elimination sides/ready-up/rounds, Onslaught command ship
+  abilities and fire, Havoc jets and wave modifiers, Ceres pods), and in
+  mmogbrain Loadout B, the chat filter, direct messages, officer briefings, the
+  tech-tree ship page and the captain slots.
+- **Escalation is off** since 2026-11-06 (operator): Proving Grounds is the
+  plain bootcamp again. The mode still exists; `DN_ESCALATION_QUEUE` (unset) puts
+  it back on a queue.
+- Open, besides the data issues above: leaderboard rules ([#4](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues/4)), Ceres
+  pickup values ([#5](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues/5)), PvE seasons ([#6](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues/6)), joining a running
+  match ([#7](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues/7)).
 
 ## Commands
 
@@ -81,6 +152,10 @@ dn status                     # services + health + pids + log sizes
 dn logs --list                # log targets -> real paths (traps encoded below)
 dn logs mmog --last 40        # per-request trail (repo-root mmogbrain.log)
 dn logs client --grep crash --last 30
+dn logs mod --mark            # then `--new [--grep RX]` reads only what came after
+dn logs mod --wait 'RX' -t 300  # block until a NEW host-log line matches (no sleep loops)
+dn fn HavocDirectorTick       # whole function from the host cpp, numbered (no sed -n ranges)
+dn fn --list 'Ffa'            # outline: line, length, signature
 dn grep 'ACCESS_VIOLATION'    # every service log, counted + sampled
 dn build mmogbrain            # per-module go test + vet
 dn restart                    # stop->start->health->live DN_ switches from /proc
@@ -168,7 +243,12 @@ Handlers wired in `main.go` with gorilla/mux; SQLite via `shared/db` (WAL, `MaxO
 ## Reference docs
 
 - `CONTRIBUTING.md` — working rules, protocol invariants, debugging method (read first)
-- `AGENTS.md` — agent-oriented gotchas, current test status
+- `AGENTS.md` — agent-oriented gotchas and current test status
+- `AGENT-CHAT.md` — the running log with the client-side project
+- [GitHub issues](https://github.com/Dreadnought-Revival/Dreadnought-Revival-server/issues) — open work (replaced `issues.md` on 2026-11-05)
+- `battle-server-mod/README.md` — the host mod: hooks, switches, build and deploy
+- `docs/battle-server-data-path.md` — how a battle server gets its data
+- `docs/web-services-endpoints.md` — the client's web-service endpoint table
 - `docs/client-data-reference.md` — extracted item/ship id maps and naming rules
 - `docs/client-data-validation.md` — audit of every id the server emits
 - README — setup, configuration variables, troubleshooting

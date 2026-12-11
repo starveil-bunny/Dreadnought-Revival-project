@@ -18,7 +18,7 @@ import (
 
 	"github.com/gorilla/mux"
 
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 )
 
 // Custom bosses (operator 2026-10-19): the admin dashboard's Bosses tab builds

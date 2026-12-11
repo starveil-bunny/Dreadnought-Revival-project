@@ -1,4 +1,4 @@
-module github.com/darkace1998/Dreadnought-Revival-project/mmogbrain
+module github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain
 
 go 1.24.0
 
@@ -8,6 +8,7 @@ require (
 	github.com/gorilla/mux v1.8.1
 	github.com/mattn/go-sqlite3 v1.14.44
 	github.com/sirupsen/logrus v1.9.4
+	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 )
 
 require (
@@ -23,9 +24,9 @@ require (
 )
 
 require (
-	github.com/darkace1998/Dreadnought-Revival-project/shared v0.0.0
+	github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared v0.0.0
 	github.com/prometheus/client_golang v1.23.2
 	golang.org/x/sys v0.44.0 // indirect
 )
 
-replace github.com/darkace1998/Dreadnought-Revival-project/shared => ../shared
+replace github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared => ../shared

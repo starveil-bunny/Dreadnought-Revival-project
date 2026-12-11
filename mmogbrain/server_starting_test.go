@@ -8,8 +8,8 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/matchmaker"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/matchmaker"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 )
 
 // The match-ready push has to carry a connectable address, or the client is
@@ -216,6 +216,7 @@ func TestMatchmakingErrorUsesAKnownReasonToken(t *testing.T) {
 	known := map[string]bool{
 		"invalid_version": true, "invalid_player": true, "invalid_fleet": true,
 		"invalid_gametype": true, "fleet_on_maintenance": true, "map_unavailable": true,
+		"empty_fleet": true, "already_in_room": true, "fleet_data_error": true,
 	}
 	payload := buildMmogMatchmakingErrorPayload("YA_EnterMatchmaking", 2, "invalid_gametype", "unsupported game mode")
 

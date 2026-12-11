@@ -576,9 +576,19 @@
     if (r.ok) return say('Good hunting, Captain.', 'good');
     playing = false; updatePlay();
     say(r.error, 'bad');
+    if (r.gwogMod) return gwogMod();
     if (r.cert) { state.certLater = false; return next(); }
     if (r.game) { state.game = {}; return next(); }
     if (r.signIn) signOut();
+  }
+
+  // gwog's Dreadnought Revival Patch is in the game folder (gwogmod_windows.go)
+  async function gwogMod() {
+    const gone = confirm("gwog's Dreadnought Revival Patch is installed and does not work with this launcher.\n\nOK: uninstall it\nCancel: keep it, off while this launcher's games start");
+    const r = await (gone ? dnRemoveGwogMod() : dnKeepGwogMod());
+    if (!r.ok) return say(r.error, 'bad');
+    say('');
+    play();
   }
 
   // ---- settings ----

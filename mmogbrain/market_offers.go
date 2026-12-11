@@ -9,7 +9,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 )
 
 // Market offers built from the original game's documented store: hero ships
@@ -22,6 +22,10 @@ import (
 // Spotlight 1, OnSale 2, Recommended 3, Popular 4, ShipVanity 5,
 // CaptainVanity 6, HavocReward 7.
 const promotionFlagFeatured = 1 << 0
+
+// promotionFlagOnSale puts an offer in the Market's On Sale section; set on
+// the offers of a running campaign (market_campaigns.go).
+const promotionFlagOnSale = 1 << 2
 
 // promotionFlagNames are the names the client's PromotionFlagSet parser
 // (0x142a62a50) accepts, by bit. Ship and captain vanity (bits 5-6) have no
@@ -46,13 +50,14 @@ func promotionFlagSetNames(flags int) []any {
 // ~4,200 GP at the GP-pack rates (500 GP $6.99 ... 14,000 GP $133.49); T2/T3
 // scale down from that.
 func heroPriceGP(tier int32) int32 {
+	// The admin dashboard can change each (market_pricing.go).
 	switch {
 	case tier <= 2:
-		return 1500
+		return marketPrice("hero_t12", 1500)
 	case tier == 3:
-		return 2500
+		return marketPrice("hero_t3", 2500)
 	default:
-		return 3500
+		return marketPrice("hero_t45", 3500)
 	}
 }
 
@@ -93,7 +98,7 @@ func heroCatalogSeeds(playerID string) []gatewayCatalogEntitySeed {
 			manufacturer:    h.manufacturer,
 			loadoutID:       h.loadoutID,
 			priceCurrencyID: vanityCurrency,
-			priceAmount:     heroPriceGP(h.tier),
+			priceAmount:     techTreePriceOr(h.loadoutID, heroPriceGP(h.tier)), // per-ship price (techtree_costs.go)
 			quantity:        1,
 			owned:           owned[h.loadoutID],
 			heroShip:        true,
@@ -208,7 +213,9 @@ var marketBundles = []marketBundle{
 
 // priceGP is the bundle's GP price. GUESS: the original euro price at 100 GP
 // per euro, the rate of the larger GP packs (14,000 GP for $133.49).
-func (b marketBundle) priceGP() int32 { return int32(b.priceEUR*100 + 0.5) }
+func (b marketBundle) priceGP() int32 {
+	return marketPrice("bundle_"+strconv.Itoa(int(b.id)), int32(b.priceEUR*100+0.5)) // dashboard override (market_pricing.go)
+}
 
 // contents resolves a bundle's heroes and cosmetics to item ids.
 func (b marketBundle) contents() (heroes, vanity []int32) {

@@ -25,6 +25,25 @@ func TestModesOnlyGetMapsWithTheirSublevel(t *testing.T) {
 	}
 }
 
+// TDM runs the rotation, which already carries Ryugu Haven (Space02), Amirani
+// and Elysium.
+func TestTDMHasRyuguHavenAmiraniAndElysium(t *testing.T) {
+	maps := mapsByGameMode["TDM"]
+	seen := map[string]bool{}
+	for _, m := range maps {
+		if seen[m.Path] {
+			t.Errorf("TDM lists %s twice", m.Path)
+		}
+		seen[m.Path] = true
+	}
+	for _, want := range []string{"/Game/Maps/MP/Space02/MP_Space02_P", "/Game/Maps/MP/Amirani/MP_Amirani_P",
+		"/Game/Maps/MP/Paradise/MP_Paradise_P"} {
+		if !seen[want] {
+			t.Errorf("TDM is missing %s", want)
+		}
+	}
+}
+
 // Onslaught uses the regular rotation, which since 2026-10-17 carries every
 // MP map (operator: "put those all up for matchmaking"), Amirani included --
 // but not the PvE season maps (2026-10-24), which have no _Onslaught sublevel.

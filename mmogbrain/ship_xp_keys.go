@@ -1,6 +1,6 @@
 package main
 
-import "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+import "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 
 // Ship XP has two id spaces, and they must not be mixed.
 //
@@ -23,13 +23,63 @@ import "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfi
 // not met" (operator). Only an account with free XP to convert got through.
 
 // hullLoadoutsForPawn is every base hull loadout (tech-tree hull id) built on
-// the pawn: the client's ship-XP keys for XP stored under that pawn.
+// the pawn, and every hero loadout: the client's ship-XP keys for XP stored
+// under that pawn.
+//
+// Heroes too since 2026-10-29. A player reported no XP on their tier 2 ships.
+// Their Marauder (VH_SupportLight_Jester_HeroLoadout_BP, hero 67043393) held
+// 8180 XP under pawn 184484238, a pawn no base hull uses, so nothing went out
+// under an id the client looks up. The tech-tree screen reads the selected
+// ship's XP by the ship's own id (0xACC170 -> 0x3FC410, the {ShipID, ShipXp}
+// search), and a hero's tree node Id is its loadout id (techTreeHeroItems).
+// GUESS: the hero's ship page passes that loadout id, as a base hull's does;
+// not yet checked on a client.
+//
+// Only heroes on a pawn NO base hull uses (2026-10-31). 26 of the 53 pawns
+// carry a base hull plus 1-3 heroes, and keying all of them listed the same
+// stored XP two to four times. YA_ConvertShipXP then failed with "not enough
+// ship XP": converting from one key drained the pawn while the reply handler
+// subtracts only from the ShipID it names (0x2A2FDD0), so the siblings kept
+// showing XP that was gone. Measured: 0 failures in the five days before the
+// hero keys went live (2026-10-29 21:42), 29 in the two days after, every
+// failing player owning such a hero.
 func hullLoadoutsForPawn(pawn int32) []int32 {
 	var out []int32
 	for _, hull := range baseShipLoadouts {
 		if id, ok := dreadgameconfig.ShipIDForPrecastLoadout(hull.loadoutID); ok && id == pawn {
 			out = append(out, hull.loadoutID)
 		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, hero := range heroShipLoadouts {
+		if id, ok := dreadgameconfig.ShipIDForPrecastLoadout(hero.loadoutID); ok && id == pawn {
+			out = append(out, hero.loadoutID)
+		}
+	}
+	return out
+}
+
+// unlistedTechTreeShipKeys is a 0 entry for every base hull and hero loadout
+// id that listed does not carry yet, in roster order.
+func unlistedTechTreeShipKeys(listed []shipXPEntry) []shipXPEntry {
+	seen := map[int32]bool{}
+	for _, e := range listed {
+		seen[e.shipID] = true
+	}
+	var out []shipXPEntry
+	add := func(id int32) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, shipXPEntry{shipID: id})
+		}
+	}
+	for _, hull := range baseShipLoadouts {
+		add(hull.loadoutID)
+	}
+	for _, hero := range heroShipLoadouts {
+		add(hero.loadoutID)
 	}
 	return out
 }

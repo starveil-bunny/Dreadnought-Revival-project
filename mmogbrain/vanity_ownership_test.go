@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 )
 
 // Fixtures (asset names from data/vanity/VanityItems_cooked.jsonl).
@@ -39,10 +39,11 @@ func TestShipVanityClasses(t *testing.T) {
 		}
 	}
 	// Every hull-specific one resolves: of the ship cosmetics only the
-	// emblems, paints, decals, shared patterns and the NPC Titan's three
-	// parts fit "every ship" -- the Titan's are hidden (isHiddenShipVanity).
+	// emblems, paints, decals and shared patterns fit "every ship". (The
+	// Titan parts were excepted here as "the NPC Titan's" until 2026-11-23;
+	// they are a Dreadnought Medium hero set, heroPartSetHullLine.)
 	for _, v := range dreadconfig.VanityItems() {
-		if v.Category() == 20 && shipVanityClasses(v) == nil && !strings.Contains(v.File, "/Titan/") {
+		if v.Category() == 20 && shipVanityClasses(v) == nil {
 			t.Errorf("mesh part %s fits no class", v.Name)
 		}
 	}
@@ -182,7 +183,7 @@ func TestCustomizerCanBuyHullCosmetic(t *testing.T) {
 	setPremium(t, pid, 1000)
 	perShip := shipVanityClientID(vanityDreadMPatter, eyShipClassByKey["DreadnoughtMedium"])
 	var sku string
-	for _, s := range vanityCatalogSeeds(nil) {
+	for _, s := range vanityCatalogSeeds(nil, nil) {
 		if s.itemID == perShip {
 			sku = s.externalID
 		}
@@ -272,7 +273,7 @@ func TestOnlyWearableCaptainItems(t *testing.T) {
 		t.Errorf("refunded %d rows, premium %d; want the bought spring outfit back (1, 100)", n, premium(t, pid))
 	}
 	// The store names the head as the game does, in every language.
-	for _, s := range vanityCatalogSeeds(nil) {
+	for _, s := range vanityCatalogSeeds(nil, nil) {
 		if s.itemID == headA02 {
 			if s.localizedName["en"] != "Facial Alteration 8" || s.localizedDescription["en"] == "" || s.displayName != "Facial Alteration 8" {
 				t.Errorf("head A02 offer: name %v description %v display %q", s.localizedName, s.localizedDescription, s.displayName)

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 )
 
 var targetSizes = map[string]int{
@@ -62,7 +62,16 @@ var targetSizes = map[string]int{
 	// "result" that nothing read -- the client's scoring table was empty, so
 	// the Ribbons screen drew no ribbon. Over one frame; chunked
 	// (frame_chunking, verified live 2026-10-01).
-	"YA_GetScoringData": 43600,
+	// 43600 -> 44179 (+579): the Ceres Awakens tech-cache row PODTDMPickup
+	// (laterScoringRows), which the 1.11/1.12 datamine predates; the pod BP
+	// fires the event and the host had no row to pay it from.
+	// 44179 -> 44303 (+124): PlayTime's and BERSERKER's EventCredits grew from
+	// "TER(n)" to "TDM(0) : TE(0) : IVN(0) : POD_TDM(0) : BC(0) : TER(n) :
+	// TURBO_TDM(0)" (62 bytes each; the BERSERKER row is also in the host's
+	// copy). The client's ParseRewardForEvent logged an error per mode and
+	// dropped the rest of the row when a non-empty value named no value for
+	// the mode; the explicit 0 is what 1.11.1's empty field meant.
+	"YA_GetScoringData": 44303,
 	// Was 227. +4278 for the quest catalog (ContractTable: the client's 24
 	// MPQuestCollection rows, ContractConfigTable, ContractNextResetTime) --
 	// the fields the client's parser for this reply (0x2A6B7F0) actually reads.
@@ -71,7 +80,12 @@ var targetSizes = map[string]int{
 	// "result") are gone -- this reply's parser (0x2A6B7F0) reads neither --
 	// and the contract state fields are strings like on the player object.
 	"YA_GetDailyContractsData": 4448,
-	"YA_GetBoosterData":        1856,
+	// 1856 -> 4047 (+2191, 2026-11-14): the game's own boosters (boosters.go)
+	// instead of invented ones -- every effect carries its Scoring pool, the
+	// common boosters have 2-4 effects each, and GoldMembershipTable holds
+	// Elite Status (6 effects) instead of nothing (its reader is the same
+	// booster parser, FUN_142a65fe0 -> FUN_142a66500).
+	"YA_GetBoosterData": 4047,
 	// 382 -> 1257 (+875): one progress entry per goal of the rebuilt careers.
 	"YA_GetCareerProgression": 1257,
 	// 277 -> 265 (-12): root "result" is now the ARRAY of {GameMode, TimeSpan,
@@ -227,9 +241,17 @@ var targetSizes = map[string]int{
 	// tree (every line's first ship's fit, and each later ship's own primary),
 	// filed under their line's anchor (techTreeFittedAnchorItems). Without them
 	// an owned ship's module details showed the "99999" placeholder (2026-10-25).
-	// 17160 -> 16240 (merge 2026-10-27): the same +2660 from those two changes,
-	// measured on this clone's data/ (13580 before them, see the 2026-10-05 re-anchor).
-	"YA_GetTechTree": 16240,
+	// 17160 -> 19503 (+2343): a module record per hero (techTreeHeroModuleItems):
+	// 240 minimal entries (the 48 heroes' secondary weapon and four abilities,
+	// ClassId = the hero's loadout id), after every base record. The client logged
+	// "Modules not found for ship id 670433xx" for each owned hero because no
+	// record was keyed by a hero's id, and the 31 fit entries no base hull
+	// researches were in no record at all ("99999"). The budget is 28000
+	// (techTreeFrameBudget, the client's 32768-byte ring less margin; shipped
+	// 27,578 before), so this leaves 8.5 KB.
+	// 18290 in this fork: its tree was 16240 before the hero records (hidden
+	// ship cosmetics are not sent), measured after the 2026-12-11 merge.
+	"YA_GetTechTree": 18290,
 	// Was 1035, +185 after fixing int32-blindness (CurrentXP/CurrentRank/
 	// RankXP/XPToNextRank/NumUnlockedShips and per-ship shipID/xp/tier now
 	// numeric strings, matching the rest of this payload family).
@@ -267,7 +289,9 @@ var targetSizes = map[string]int{
 	// on this account. GetTechTreeItemState (0x543890) matches this array exactly.
 	// 3311 -> 2411 (-900): the hidden ship cosmetics (isHiddenShipVanity) are
 	// no longer among the owned ids.
-	"YA_GetPlayerPurchases": 2411,
+	// 2411 -> 2441 (+30): Standard Issue (M) and (F), the starting outfits,
+	// are free (2 x 15 bytes); no template outfit was owned before.
+	"YA_GetPlayerPurchases": 2441,
 	// Was 305, then 233 after removing fabricated Eligible/isEligible bool
 	// fields (issue #51 — zero footprint in the client binary). Now 953: the
 	// body is the FleetTypes/Maintenance shape FUN_142a78790 actually parses,
@@ -405,15 +429,34 @@ var targetSizes = map[string]int{
 	// 21790 -> 16270 (-5520): the hull lines' "_Default" parts (shown "None")
 	// and the Titan's parts are no longer owned/sent (isHiddenShipVanity),
 	// with their per-ship forms.
-	"YA_PlayerGet": 16270,
+	// 16270 -> 20590 (+4320): ShipXps also lists every base hull and hero the
+	// player does NOT own, at 0, by the client's key only. The client adds to
+	// this list only here; the in-session push and the YA_UnlockItem reply can
+	// only subtract from ships already in it (0x2A2FDD0, 0x2A2621E), so a ship
+	// researched mid-session never showed its XP until a relog (2026-10-29).
+	// ShipXps comes before the owned items, so playerDataFrameBudget still
+	// holds; a big account defers a few more items to YA_PushInventory.
+	// 20590 -> 20689 (+99): Standard Issue (M)/(F) are free, so owned (2 Items
+	// x 46 bytes), and the default captain wears CH_Attachment_Default instead
+	// of no headwear ("-1" -> "872349736", +7 in disp).
+	// 26387 -> 26209 (-178): the placeholder CustomRoom object is gone. Its
+	// presence alone put the player in a custom room (0x2A70DA0 sets the
+	// in-room flag mmog +0x3B08), which hid the rewards page of the first
+	// match after every login.
+	// 26209 -> 26213 (+4): a new player starts with 10000 GP (operator
+	// 2026-11-07), so Points is "10000" instead of "0".
+	// This fork: 20689 -> 20693, the same +4 on top of our own payload (the
+	// 26k figures above are upstream's, whose YA_PlayerGet carries more).
+	"YA_PlayerGet": 20693,
 	// +56 on 2026-08-04: each of the four fleet loadout entries gained m_shipId
 	// (14 bytes x 4). Without it the hangar loaded the LIGHT bay for every owned
 	// ship -- all four starters are Mediums -- while tech tree ships, which
 	// carry a ship id, loaded the correct bay for their size. See the comment
 	// at the field in buildMmogPlayerFleetsPayload.
-	"YA_PlayerFleets":          2144,
-	"YA_GetSeasonProgress":     146,
-	"YA_GetPlayersInformation": 326,
+	"YA_PlayerFleets":      2144,
+	"YA_GetSeasonProgress": 146,
+	// 326 -> 333 (+7): the default captain's headwear, "-1" -> "872349736".
+	"YA_GetPlayersInformation": 333,
 	// Was 115, -14 after removing fabricated ReturnValue field (issue #52).
 	"YA_CheckReturn":               101,
 	"YA_AnalyticsBeginTransaction": 124,
@@ -528,7 +571,8 @@ func TestPayloadRegressionFixShrinksHeavyBootstrapPayloads(t *testing.T) {
 		"YA_RequestStaticFleetData": 30000,
 		// 44376 until 2026-10-06; the owned cosmetics added 13432 bytes of
 		// real content (see the YA_PlayerGet size note), not untrimmed bloat.
-		"YA_PlayerGet":    44376 - 13432,
+		// Less 4320 on 2026-10-29: ShipXps lists unowned ships too (same note).
+		"YA_PlayerGet":    44376 - 13432 - 4320,
 		"YA_PlayerFleets": 900,
 	}
 

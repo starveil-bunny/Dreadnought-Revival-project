@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
 	"github.com/sirupsen/logrus"
 )
 
@@ -102,7 +102,7 @@ func buildMmogRequestResponsePayload(requestName string, playerPID string, paylo
 	case "YA_FleetEligibility":
 		return buildMmogFleetEligibilityPayload()
 	case "YA_Tune":
-		return buildMmogTunePayload()
+		return buildMmogTuneReplyFor(playerPID) // tune_reply.go
 
 	// --- Matchmaking & Rooms ---
 	case "YA_EnterMatchmaking":
@@ -114,6 +114,7 @@ func buildMmogRequestResponsePayload(requestName string, playerPID string, paylo
 		squadHubInstance.cancelSquadMatchmaking(playerPID)
 		return buildMmogLeaveMatchmakingPayload(requestName, playerPID)
 	case "YA_QueryRooms":
+		logCustomRoomRequest(requestName, playerPID, payload)
 		return buildMmogQueryRoomsPayload()
 	case "YA_RoomStart", "YA_CustomRoomCreate", "YA_CustomRoomStartMatch",
 		"YA_CustomRoomStartMatchCountdown", "YA_CustomRoomCancelMatchCountdown",
@@ -123,6 +124,10 @@ func buildMmogRequestResponsePayload(requestName string, playerPID string, paylo
 		"YA_CustomRoomInvite", "YA_CustomRoomAnalyticsInvite",
 		"YA_CustomRoomEnterFleetSelect", "YA_CustomRoomExitFleetSelect",
 		"YA_RequeuingRoomStart":
+		logCustomRoomRequest(requestName, playerPID, payload) // custom_rooms.go
+		if reply, ok := handleCustomRoomRequest(requestName, playerPID, payload); ok {
+			return reply
+		}
 		return buildMmogRoomSuccessPayload(mmogRoomResponseName(requestName))
 
 	// --- Squads ---
@@ -155,12 +160,17 @@ func buildMmogRequestResponsePayload(requestName string, playerPID string, paylo
 	// --- Market / Purchases ---
 	case "YA_PurchaseItem", "YA_BuyItem", "YA_Purchase", "YA_Buy":
 		return buildMmogPurchasePayload(requestName, playerPID, payload)
-	case "YA_BuyEliteStatus", "YA_BuyDaypass", "YA_ActivateElite":
-		return buildMmogElitePurchasePayload(requestName, playerPID, payload)
+	// REMOVED 2026-11-09: "YA_BuyEliteStatus"/"YA_BuyDaypass"/"YA_ActivateElite"
+	// and "YA_ConvertXPToCredits"/"YA_ExchangeXP". None of the five names is in
+	// the client binary (no UTF-16 or ASCII occurrence), so no client ever
+	// sent them; they were reachable only by speaking the protocol directly
+	// with a token. The elite handler priced Duration*50 in int32, so a
+	// Duration of 42949673 made the price -2147483646 and the "deduction"
+	// ADDED 2.1 billion GP; the XP ones sold free XP for credits/GP at made-up
+	// rates. Elite membership is bought through the market bundles
+	// (grantMarketBundle); free XP is bought with GP through YA_ConvertShipXP.
 	case "YA_ConvertShipXP":
 		return buildMmogConvertShipXPPayload(playerPID, payload)
-	case "YA_ConvertXPToCredits", "YA_ExchangeXP":
-		return buildMmogXPConversionPayload(requestName, playerPID, payload)
 	// Daily contracts (daily_contracts.go): reroll and acknowledge, the only
 	// contract requests the client sends.
 	case "YA_ContractReplace":
@@ -230,6 +240,15 @@ func buildMmogRequestResponsePayload(requestName string, playerPID string, paylo
 	case "YA_Connect":
 		return buildMmogConnectPayload(playerPID)
 	case "YA_PlayerStateInHangar", "YA_UserLogout", "YA_ReconnectJoinChannels":
+		return buildMmogRequestSuccessPayload(requestName)
+	// YA_DisconnectClient is the client's goodbye: sender 0x2A18A00-0x2A18A6D
+	// writes only RT and "reason", and UUI_LoginGateScreen::ExitGame
+	// (0xAD9B90-0xAD9C86) calls it with "Exit from LoginGate screen" right
+	// before the game closes. strxref finds the name in that sender alone,
+	// never in the reply dispatcher, so nothing reads an answer. It fell to
+	// the default case: an "unknown MMOG request" warning and an error reply
+	// per exit (1-2 a day, 2026-11-12).
+	case "YA_DisconnectClient":
 		return buildMmogRequestSuccessPayload(requestName)
 	case "YA_UnlockItem":
 		return buildMmogUnlockItemPayload(playerPID, payload)

@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	mmogdb "github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/db"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/matchmaker"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	mmogdb "github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/db"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/matchmaker"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/sirupsen/logrus"
 )
@@ -485,7 +485,10 @@ func TestPlayersInformationPayloadUsesDisplayInfoShape(t *testing.T) {
 	if !bytes.Contains(infos, protocol.AppendStringField(nil, "DisplayInfo", defaultCaptainDisplayInfo)) {
 		t.Fatal("YA_GetPlayersInformation missing DisplayInfo")
 	}
-	if !bytes.Contains(infos, protocol.AppendStringField(nil, "Rank", "1")) {
+	// A fresh account (current_rank 1, 100 XP) is the client's rank position 0:
+	// Rank is the 0-based ladder position the client uses as the icon number,
+	// not the server's 1-based current_rank (see clientRankPosition).
+	if !bytes.Contains(infos, protocol.AppendStringField(nil, "Rank", "0")) {
 		t.Fatal("YA_GetPlayersInformation missing Rank")
 	}
 	if !bytes.Contains(infos, protocol.AppendStringField(nil, "UnlockedFleetType", "1")) {
@@ -868,7 +871,7 @@ func TestMmogPlayerStatePersistsCurrencyPerPlayer(t *testing.T) {
 	if !bytes.Contains(playerBGet, protocol.AppendStringField(nil, "Credits", "10000")) {
 		t.Fatal("second player should keep default soft currency")
 	}
-	if !bytes.Contains(playerBGet, protocol.AppendStringField(nil, "Points", "0")) {
+	if !bytes.Contains(playerBGet, protocol.AppendStringField(nil, "Points", "10000")) {
 		t.Fatal("second player should keep default premium currency")
 	}
 }
@@ -929,9 +932,19 @@ func TestMmogLoadoutMutationsPersistPerPlayer(t *testing.T) {
 	const playerB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	starter := starterShipLoadouts()[0]
 
+	// CHANGED 2026-11-10: the fitted weapon was the made-up id 123456789.
+	// Loadout ownership is enforced by default now (loadout_ownership.go), so
+	// the test fits something the player has: the ship's own secondary weapon,
+	// in the primary slot.
+	fitted := starter.weaponSecondaryItemID()
+	if fitted <= 0 || fitted == starter.weaponPrimaryItemID() {
+		t.Fatalf("starter ship has no distinct secondary weapon to fit (%d)", fitted)
+	}
+	fittedText := strconv.Itoa(int(fitted))
+
 	_ = buildMmogPlayerGetPayload(playerA)
 	mutation := protocol.AppendInt32Field(nil, "LoadoutID", starter.loadoutID())
-	mutation = protocol.AppendInt32Field(mutation, "weaponPrimary", 123456789)
+	mutation = protocol.AppendInt32Field(mutation, "weaponPrimary", fitted)
 	mutation = protocol.AppendStringField(mutation, "Name", "Persisted Test Loadout")
 	if err := persistMmogPlayerMutation(playerA, "YA_UpdateShipLoadout", mutation); err != nil {
 		t.Fatalf("persist update loadout: %v", err)
@@ -945,7 +958,7 @@ func TestMmogLoadoutMutationsPersistPerPlayer(t *testing.T) {
 	// int32SliceToStrings' doc comment in response_builders.go); this only
 	// affects our outgoing wire format, not the incoming mutation parser
 	// above, which still accepts int32 from the client.
-	if !bytes.Contains(playerAGet, protocol.AppendStringField(nil, "weaponPrimary", "123456789")) {
+	if !bytes.Contains(playerAGet, protocol.AppendStringField(nil, "weaponPrimary", fittedText)) {
 		t.Fatal("player A loadout mutation was not persisted")
 	}
 	if !bytes.Contains(playerAGet, protocol.AppendStringField(nil, "name", "Persisted Test Loadout")) {
@@ -953,7 +966,7 @@ func TestMmogLoadoutMutationsPersistPerPlayer(t *testing.T) {
 	}
 
 	playerBGet := buildMmogPlayerGetPayload(playerB)
-	if bytes.Contains(playerBGet, protocol.AppendInt32Field(nil, "weaponPrimary", 123456789)) {
+	if bytes.Contains(playerBGet, protocol.AppendStringField(nil, "weaponPrimary", fittedText)) {
 		t.Fatal("player B should not see player A loadout mutation")
 	}
 	if bytes.Contains(playerBGet, protocol.AppendStringField(nil, "name", "Persisted Test Loadout")) {
@@ -994,24 +1007,38 @@ func TestMmogSavePlayerDisplayInformationPersistsForPlayersInformation(t *testin
 	}
 }
 
+// A save without a captain look changes nothing, and the player is served the
+// default look.
+//
+// CHANGED 2026-11-10: this sent only a "DisplayName" and expected the default
+// look to be WRITTEN to the row. A client-sent DisplayName is no longer read
+// (it renamed the account; see persistSavePlayerDisplayInformation), so such a
+// request is a no-op; the default comes from the read path, as it always did
+// for a player who never saved a captain.
 func TestMmogSavePlayerDisplayInformationFallsBackToDefaultDisplayInfo(t *testing.T) {
 	database := useTempMmogPlayerStateDB(t)
 	const playerPID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-	const displayName = "OnlyName"
 
 	_ = buildMmogPlayerGetPayload(playerPID)
+	var nameBefore string
+	if err := database.QueryRow(`SELECT display_name FROM player_state WHERE user_id=?`, playerPID).Scan(&nameBefore); err != nil {
+		t.Fatalf("query display name: %v", err)
+	}
 
-	mutation := protocol.AppendStringField(nil, "DisplayName", displayName)
+	mutation := protocol.AppendStringField(nil, "DisplayName", "OnlyName")
 	if err := persistMmogPlayerMutation(playerPID, "YA_SavePlayerDisplayInformation", mutation); err != nil {
 		t.Fatalf("persist save player display information: %v", err)
 	}
 
-	var storedDisplayInfo string
-	if err := database.QueryRow(`SELECT display_info FROM player_state WHERE user_id=?`, playerPID).Scan(&storedDisplayInfo); err != nil {
+	var storedName string
+	if err := database.QueryRow(`SELECT display_name FROM player_state WHERE user_id=?`, playerPID).Scan(&storedName); err != nil {
 		t.Fatalf("query saved player display information: %v", err)
 	}
-	if storedDisplayInfo != defaultCaptainDisplayInfo {
-		t.Fatalf("stored display info = %q, want %q", storedDisplayInfo, defaultCaptainDisplayInfo)
+	if storedName != nameBefore {
+		t.Fatalf("display name = %q after a save carrying DisplayName, want it unchanged (%q)", storedName, nameBefore)
+	}
+	if served := mmogPlayerStateForPID(playerPID).displayInfo; served != defaultCaptainDisplayInfo {
+		t.Fatalf("served display info = %q, want %q", served, defaultCaptainDisplayInfo)
 	}
 }
 
@@ -1218,23 +1245,33 @@ func TestAliasResponsesEchoRequestRT(t *testing.T) {
 	}
 }
 
+// CHANGED 2026-11-10: this bought the Trafalgar's PAWN id through the SKU
+// "ship_trafalgar_184483981" for credits. A pawn was never for sale (the
+// shipped catalog has no YPawn SKU, see marketCatalogSellsCategory, and a hull
+// is claimed through research); it sold only because the purchase path sold
+// any id it could price. What the test is for -- an offer-shaped request, with
+// no ItemID, resolves to its item and is answered with a root "result" -- is
+// kept, with an offer the store does make: a hero ship, "999<id>", for GP.
 func TestPurchaseItemAcceptsClientOfferShape(t *testing.T) {
 	database := useTempMmogPlayerStateDB(t)
 	const playerPID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	if err := seedMmogPlayerState(database, playerPID); err != nil {
 		t.Fatalf("seed player state: %v", err)
 	}
-	// 20,000 used to cover a Trafalgar because the purchase path charged from a
-	// hand-written table (5,000) while the store advertised
-	// gatewayMarketCreditPrice. Those now agree, so a Tier 2 hull costs what the
-	// shelf says: 50,000. See purchasePriceForItem.
-	if _, err := database.Exec(`UPDATE player_state SET soft_currency=200000 WHERE user_id=?`, playerPID); err != nil {
+	if _, err := database.Exec(`UPDATE player_state SET premium_currency=50000000 WHERE user_id=?`, playerPID); err != nil {
 		t.Fatalf("seed currency: %v", err)
 	}
-	offer := extractedMarketItemExternalID(extractedShipIDTrafalgar, "")
+	var hero int32
+	for _, h := range heroShipLoadouts {
+		if _, havoc := havocUnlockThreshold(h.loadoutID); !havoc {
+			hero = h.loadoutID
+			break
+		}
+	}
+	offer := "999" + strconv.Itoa(int(hero)) // heroCatalogSeeds' externalID
 	request := protocol.AppendStringField(nil, "offer", offer)
 	request = protocol.AppendInt32Field(request, "quantity", 1)
-	request = protocol.AppendStringField(request, "currency", "CR")
+	request = protocol.AppendStringField(request, "currency", "SP_regular")
 	request = protocol.AppendStringField(request, "campaign", "")
 	request = protocol.AppendStringField(request, "priceId", "price_free")
 
@@ -1245,15 +1282,22 @@ func TestPurchaseItemAcceptsClientOfferShape(t *testing.T) {
 	if !bytes.Contains(purchase, protocol.AppendStringField(nil, "result", "bought")) {
 		t.Fatalf("offer-shaped purchase did not succeed: %x", purchase)
 	}
-	if !bytes.Contains(purchase, protocol.AppendStringField(nil, "itemID", strconv.Itoa(int(extractedShipIDTrafalgar)))) {
+	if !bytes.Contains(purchase, protocol.AppendStringField(nil, "itemID", strconv.Itoa(int(hero)))) {
 		t.Fatal("offer-shaped purchase did not resolve offer to itemID")
 	}
 	var count int
-	if err := database.QueryRow(`SELECT COUNT(*) FROM player_purchases WHERE user_id=? AND item_id=? AND currency='CR'`, playerPID, extractedShipIDTrafalgar).Scan(&count); err != nil {
+	if err := database.QueryRow(`SELECT COUNT(*) FROM player_purchases WHERE user_id=? AND item_id=? AND currency='SP_regular'`, playerPID, hero).Scan(&count); err != nil {
 		t.Fatalf("count purchases: %v", err)
 	}
 	if count != 1 {
 		t.Fatalf("persisted purchases = %d, want 1", count)
+	}
+
+	// The pawn SKU it used to buy is refused, and nothing is charged for it.
+	pawnOffer := protocol.AppendStringField(nil, "offer", extractedMarketItemExternalID(extractedShipIDTrafalgar, ""))
+	refused := buildMmogPurchasePayload("YA_PurchaseItem", playerPID, pawnOffer)
+	if !bytes.Contains(refused, protocol.AppendStringField(nil, "detailedResult", "not for sale")) {
+		t.Fatalf("a pawn id was not refused as not for sale: %x", refused)
 	}
 }
 
@@ -1268,19 +1312,14 @@ func TestPurchasedShipUpdatesTechTreeAndProgressionOwnership(t *testing.T) {
 	if err := seedMmogPlayerState(database, playerPID); err != nil {
 		t.Fatalf("seed player state: %v", err)
 	}
-	// See the note in TestPurchaseItemAcceptsClientOfferShape: the price a hull
-	// costs is now the price the store shows for it.
-	if _, err := database.Exec(`UPDATE player_state SET soft_currency=200000 WHERE user_id=?`, playerPID); err != nil {
-		t.Fatalf("seed currency: %v", err)
-	}
-
-	purchaseRequest := protocol.AppendInt32Field(nil, "ItemID", extractedShipIDTrafalgar)
-	// The client reads a ROOT string "result" and succeeds only on "bought"
-	// (reply branch 0x2A2CAE8, verified 2026-09-23); the old result-object with
-	// status "ok" is what logged "PurchaseResult: id: amount:0 result:".
-	purchase := buildMmogPurchasePayload("YA_BuyItem", playerPID, purchaseRequest)
-	if !bytes.Contains(purchase, protocol.AppendStringField(nil, "result", "bought")) {
-		t.Fatalf("purchase did not succeed: %x", purchase)
+	// CHANGED 2026-11-10: the row was made by BUYING the Trafalgar's pawn id
+	// for credits. A pawn is not for sale and that purchase is refused now
+	// (TestPurchaseSellsOnlyWhatTheStoreOffers); what this test pins is how
+	// the two replies report a ship row the player has a purchase row for,
+	// so the row is written directly.
+	if _, err := database.Exec(`INSERT INTO player_purchases(user_id,item_id,item_type,price_paid,currency) VALUES(?,?,?,?,?)`,
+		playerPID, extractedShipIDTrafalgar, "ship", 50000, mmogCurrencyCredits); err != nil {
+		t.Fatalf("seed purchase row: %v", err)
 	}
 
 	techTree := buildMmogTechTreePayload(playerPID)
@@ -1368,15 +1407,36 @@ func TestMmogCustomRoomActionsUseResponseRTs(t *testing.T) {
 		if rt != expectedRT {
 			t.Fatalf("%s RT = %q, want %s", requestName, rt, expectedRT)
 		}
+		// The lobby flow replies (custom_rooms.go) send ROOT "result" as the
+		// int the client reads (EYCustomMatchError), not the generic object.
+		if _, ok := protocol.ExtractInt32Field(payload, "result"); ok {
+			continue // answered by the lobby flow (custom_rooms.go)
+		}
 
 		result := extractNamedMmogObject(t, payload, "result")
 		if !bytes.Contains(result, protocol.AppendInt32Field(nil, "Code", 0)) {
 			t.Fatalf("%s missing Code=0", expectedRT)
 		}
-		if !bytes.Contains(result, appendFieldMarker("Room", 0x0c)) {
-			t.Fatalf("%s missing Room object", expectedRT)
+		// The client reads a created room from the ROOT "roomInfo" node
+		// (dispatcher 0x142A2AF87 -> parser 0x142A69BB0, custom_rooms.go); the
+		// "result" Room object is the generic reply's, and the order of this
+		// map decides whether a room exists yet for the settings requests.
+		// The ChangeSettings reply has no room object at all: its reader
+		// (YA_CustomRoomSettingsUpdateResponse) takes gameMode/mapName/settings
+		// from the ROOT (buildCustomRoomSettingsPayload).
+		if requestName == "YA_CustomRoomChangeSettings" && protocol.ExtractStringField(payload, "gameMode") != "" {
+			continue
+		}
+		if !bytes.Contains(result, appendFieldMarker("Room", 0x0c)) &&
+			!bytes.Contains(payload, appendFieldMarker("roomInfo", 0x0c)) {
+			t.Fatalf("%s has neither a roomInfo nor a Room object", expectedRT)
 		}
 	}
+	if requestName := "YA_CustomRoomCreate"; !bytes.Contains(buildMmogRequestResponsePayload(requestName, defaultMmogPlayerPID, nil),
+		appendFieldMarker("roomInfo", 0x0c)) {
+		t.Fatal("YA_CustomRoomCreateResponse missing roomInfo")
+	}
+	handleCustomRoomRequest("YA_CustomRoomUserLeave", defaultMmogPlayerPID, nil)
 
 	payload := buildMmogRequestResponsePayload("YA_CustomRoomInvite", defaultMmogPlayerPID, nil)
 	if rt := protocol.ExtractStringField(payload, "RT"); rt != "YA_CustomRoomInvite" {
@@ -2292,11 +2352,11 @@ func TestPlayerGetPayloadUsesSquadObjectShape(t *testing.T) {
 	if bytes.Contains(shipXps, appendFieldMarker("ShipID", 0x56)) {
 		t.Fatal("ShipXps should not fabricate ship XP entries")
 	}
-	// No CustomRoom object at all: its presence alone sets the client's
-	// in-room flag (YMmogbrain +0x3B08, 0x2A28DCC), which sends PvE end of
-	// match to the null custom-room EOM class (black screen, 2026-10-24).
-	if bytes.Contains(payload, appendFieldMarker("CustomRoom", 0x0c)) || bytes.Contains(payload, []byte("CustomRoom")) {
-		t.Fatal("YA_PlayerGet must not carry a CustomRoom object")
+	// No CustomRoom: its presence alone sets the client's in-room flag
+	// (0x2A70DA0, mmog +0x3B08), which hides the end-of-match rewards page
+	// (response_builders.go). Absent is the client's "not in a room" branch.
+	if bytes.Contains(payload, []byte("CustomRoom")) {
+		t.Fatal("YA_PlayerGet must not send a CustomRoom object: the client then thinks the player is in a custom room")
 	}
 }
 
@@ -2463,10 +2523,9 @@ func TestTunePayloadUsesClientParserShape(t *testing.T) {
 		"HavocTune",
 		"GameModifiersTune",
 	} {
-		sectionJSON := protocol.ExtractStringField(returning, section)
-		if sectionJSON == "" {
-			t.Fatalf("YA_Tune %s missing or empty", section)
-		}
+		// An ARRAY of row objects since 2026-11-07 (tune_reply.go): the
+		// client's rebuild walks the table's children; a JSON string had none.
+		extractNamedMmogArray(t, returning, section)
 	}
 
 	result := extractNamedMmogObject(t, document, "result")
@@ -2654,12 +2713,13 @@ func TestObserverOnlyBootstrapResponsePolicy(t *testing.T) {
 		wantFrames  int
 		wantDelayed bool
 	}{
-		// YA_GetDailyContractsData is answered, but only after YA_PlayerGet
-		// (the pending queue). It used to be withheld outright on the belief
-		// that any answer arms the hangar-entry recursion; 2026-09-25 traced
-		// that recursion to our reply lacking a ContractTable
-		// (mpquest_contracts.go).
-		{requestName: "YA_GetDailyContractsData", wantFrames: 0, wantDelayed: true},
+		// YA_GetDailyContractsData is answered as it arrives, before
+		// YA_PlayerGet, in the client's own order (2026-11-18: deferred, the
+		// contracts list was built from an empty quest collection at hangar
+		// entry). It used to be withheld outright on the belief that any
+		// answer arms the hangar-entry recursion; 2026-09-25 traced that
+		// recursion to our reply lacking a ContractTable (mpquest_contracts.go).
+		{requestName: "YA_GetDailyContractsData", wantFrames: 1},
 		{requestName: "YA_GetSeasonProgress", wantFrames: 1},
 	} {
 		requestName := tc.requestName
@@ -2869,6 +2929,8 @@ func TestSafeNoopClientCallsReturnSuccess(t *testing.T) {
 		"YA_AnalyticsEndTransaction",
 		"YA_AnalyticsUpdateTransaction",
 		"YA_ReconnectJoinChannels",
+		// The goodbye the client sends as it exits (2026-11-12).
+		"YA_DisconnectClient",
 	} {
 		payload := buildMmogRequestResponsePayload(name, defaultMmogPlayerPID, nil)
 		if !bytes.Contains(payload, protocol.AppendStringField(nil, "RT", name)) {
@@ -3141,15 +3203,22 @@ func TestElitePurchasePersistsMembershipExpiry(t *testing.T) {
 		t.Fatalf("YA_PlayerGet before any purchase must omit Membership entirely, got payload=%x", before)
 	}
 
-	purchaseRequest := protocol.AppendInt32Field(nil, "Duration", 30)
-	purchase := buildMmogElitePurchasePayload("YA_BuyEliteStatus", playerPID, purchaseRequest)
-	purchaseResult := extractNamedMmogObject(t, purchase, "result")
-	if status := protocol.ExtractStringField(purchaseResult, fieldStatus); status != "ok" {
-		t.Fatalf("elite purchase status = %q, want ok (payload=%x)", status, purchase)
+	// Membership is granted by the market bundles (grantMarketBundle ->
+	// extendMembershipTx); the standalone YA_BuyEliteStatus handler was
+	// removed 2026-11-09 (response_dispatcher.go).
+	tx, err := database.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
 	}
-	purchaseExpiry, ok := protocol.ExtractInt32Field(purchaseResult, "ExpireTime")
-	if !ok || purchaseExpiry <= 0 {
-		t.Fatalf("elite purchase response ExpireTime = %d (ok=%v), want positive", purchaseExpiry, ok)
+	purchaseExpiry, err := extendMembershipTx(tx, playerPID, 30, int32(time.Now().Unix()))
+	if err != nil {
+		t.Fatalf("extend membership: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if purchaseExpiry <= 0 {
+		t.Fatalf("membership ExpireTime = %d, want positive", purchaseExpiry)
 	}
 
 	after := buildMmogPlayerGetPayload(playerPID)
@@ -3170,22 +3239,45 @@ func TestPurchasedItemTypeMatchesRealItemCategory(t *testing.T) {
 		t.Fatalf("seed currency: %v", err)
 	}
 
-	const weaponItemID int32 = 100597772 // Repeater Turrets, confirmed YWeapon in ItemIDTable.json
-	request := protocol.AppendInt32Field(nil, "ItemID", weaponItemID)
-	// The client reads a ROOT string "result" and succeeds only on "bought"
-	// (reply branch 0x2A2CAE8, verified 2026-09-23); the old result-object with
-	// status "ok" is what logged "PurchaseResult: id: amount:0 result:".
-	purchase := buildMmogPurchasePayload("YA_PurchaseItem", playerPID, request)
-	if !bytes.Contains(purchase, protocol.AppendStringField(nil, "result", "bought")) {
-		t.Fatalf("weapon purchase did not succeed: %x", purchase)
+	// CHANGED 2026-11-10: this bought the SHARED form of a weapon (100597772,
+	// Repeater Turrets, YWeapon in ItemIDTable.json) for credits, with no
+	// research. The shared form is not sold (a weapon is researched and then
+	// bought as its per-ship item); the type rule the test is about is
+	// checked on the function, and on a real research record.
+	const weaponItemID int32 = 100597772
+	if got := purchasedItemType(weaponItemID); got != "weapon" {
+		t.Fatalf("purchasedItemType(%d) = %q, want %q (must not default every purchase to ship)", weaponItemID, got, "weapon")
 	}
-
+	// A weapon on a hull the new player already has (a starter ship), so the
+	// hull prerequisite of research is met.
+	var perShipWeapon, cost int32
+	for _, item := range techTreeBaseItems() {
+		if _, ok := perShipResearchRow(item.id); !ok || (item.id>>24)&0xff != 5 {
+			continue
+		}
+		if _, missing := missingHullPrerequisite(playerPID, item.id); missing {
+			continue
+		}
+		perShipWeapon, cost = item.id, item.xpCost
+		break
+	}
+	if perShipWeapon == 0 {
+		t.Fatal("no per-ship weapon of a starter hull in the tech tree")
+	}
+	if _, err := database.Exec(`UPDATE player_state SET free_xp=? WHERE user_id=?`, cost, normalizedPlayerStatePID(playerPID)); err != nil {
+		t.Fatalf("seed free xp: %v", err)
+	}
+	unlock := protocol.AppendStringField(nil, "ItemID", strconv.Itoa(int(perShipWeapon)))
+	unlock = protocol.AppendStringField(unlock, "FreeXp", strconv.Itoa(int(cost)))
+	if err := persistMmogPlayerMutation(playerPID, "YA_UnlockItem", unlock); err != nil {
+		t.Fatalf("research: %v", err)
+	}
 	var itemType string
-	if err := database.QueryRow(`SELECT item_type FROM player_purchases WHERE user_id=? AND item_id=?`, normalizedPlayerStatePID(playerPID), weaponItemID).Scan(&itemType); err != nil {
-		t.Fatalf("query persisted item_type: %v", err)
+	if err := database.QueryRow(`SELECT item_type FROM player_purchases WHERE user_id=? AND item_id=?`, normalizedPlayerStatePID(playerPID), perShipWeapon).Scan(&itemType); err != nil {
+		t.Fatalf("query persisted item_type of %d: %v", perShipWeapon, err)
 	}
 	if itemType != "weapon" {
-		t.Fatalf("persisted item_type = %q, want %q (purchasedItemType must not default every purchase to ship)", itemType, "weapon")
+		t.Fatalf("persisted item_type = %q, want %q", itemType, "weapon")
 	}
 }
 

@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/matchmaker"
-	"github.com/darkace1998/Dreadnought-Revival-project/mmogbrain/protocol"
-	dreadconfig "github.com/darkace1998/Dreadnought-Revival-project/shared/dreadgameconfig"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/matchmaker"
+	"github.com/Dreadnought-Revival/Dreadnought-Revival-server/mmogbrain/protocol"
+	dreadconfig "github.com/Dreadnought-Revival/Dreadnought-Revival-server/shared/dreadgameconfig"
 	"github.com/sirupsen/logrus"
 )
 
@@ -219,7 +219,13 @@ func readChatTextFile(name string) ([]string, error) {
 // cmdHelp: /help is the whole list; /help <word> only the lines containing
 // it, since the in-game chat cannot be scrolled back (no binding for it).
 func cmdHelp(c *chatCommandCtx) string {
-	text := chatHelpText(isChatAdmin(c.pid))
+	text := chatHelpText(isChatAdmin(c.pid)) +
+		"\n/pvp-only -- queue against players only, no bots" +
+		"\n/pvp -- queue with bots filling the teams (default)" +
+		"\n/queue -- show your queue choice"
+	if staffLine := staffHelpLine(staffRoleOf(c.pid)); staffLine != "" {
+		text += "\n" + staffLine
+	}
 	if len(c.args) == 0 {
 		return text
 	}
@@ -590,7 +596,7 @@ func sendChatHelpOnLogin(peer *socialPeer) {
 
 // sendServerLine sends one Server line to one player in channel.
 func sendServerLine(peer *socialPeer, channel, text string) {
-	_ = peer.send(serverChatProfile())
+	_ = peer.sendServerProfile(false)
 	for _, line := range strings.Split(text, "\n") {
 		_ = peer.send(chatMessageNotice("chat.channel.message", channel, serverChatEntry(), line))
 	}
